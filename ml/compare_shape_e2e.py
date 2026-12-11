@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import resource
 import shutil
 import subprocess
 import time
@@ -30,6 +31,9 @@ from .gate_eval import cutoff, split_ids
 from .shape_e2e_inputs import prepare_shape_metadata, verify_shape_metadata
 
 MAIN_CLASS = "sigspatial25.ApproxQueryExp"
+SYNOPSIS_ONLY = "synopsis_only"  # original SynopsisLake: every answer from H, no gate decision, no raw data
+# metric,value rows written by Java -resourceFile; the two text rows are kept as strings.
+_TEXT_RESOURCES = ("mode", "raw_load_mode")
 BOUNDS = ["minLon", "maxLon", "minLat", "maxLat"]
 
 
@@ -79,7 +83,7 @@ def _syn(frame):
     return s.astype(str).str.lower().eq("true").to_numpy()
 
 
-def validate_answers(frame, histogram_answers, exact_answers, expected_cutoff, *, exact=False):
+def validate_answers(frame, histogram_answers, exact_answers, expected_cutoff, *, exact=False, synopsis_only=False):
     """Check real fallback and acceptance; arrays follow Java query-file order."""
     h, raw = np.asarray(histogram_answers, float), np.asarray(exact_answers, float)
     if len(frame) != len(raw) or h.shape != raw.shape:
@@ -93,6 +97,10 @@ def validate_answers(frame, histogram_answers, exact_answers, expected_cutoff, *
     if exact:
         if accepted.any() or not np.array_equal(answer, raw) or (frame.rawNs <= 0).any():
             raise ValueError("Exact mode must return real raw counts with positive scan time")
+        return
+    if synopsis_only:
+        if not np.allclose(answer, h, rtol=0, atol=1e-8) or (frame.rawNs != 0).any():
+            raise ValueError("Synopsis-only mode must return H for every query without a raw scan")
         return
     score = frame.errorScore.to_numpy(float)
     if not np.isfinite(score).all() or not np.array_equal(accepted, score <= expected_cutoff):
@@ -143,10 +151,19 @@ def _config(config):
     if c["seed"] != c["model_training_seed"]:
         raise ValueError("seed must match model_training_seed; no new test split for old weights")
     c["shape_enabled"] = _bool(c.get("shape_enabled", True))
+    # Resource accounting (CPU, /proc I/O, peak memory, raw scans) is on by default; it only wraps the raw scanner.
+    c["resource_metrics"] = _bool(c.get("resource_metrics", True))
+    c["raw_load"] = str(c.get("raw_load") or "eager").strip().lower()
+    if c["raw_load"] not in ("eager", "lazy"):
+        raise ValueError("raw_load must be eager (published behaviour) or lazy (read raw data on first fallback)")
+    c["time_synopsis_only"] = _bool(c.get("time_synopsis_only", False))
+    c["node_vcpus"] = int(c.get("node_vcpus") or os.cpu_count() or 1)
+    if c["node_vcpus"] < 1:
+        raise ValueError("node_vcpus must be positive")
     models = c.get("models", "v1,v1_no_skew")
     c["models"] = [x.strip() for x in models.split(",") if x.strip()] if isinstance(models, str) else list(models)
     if (not c["models"] or len(set(c["models"])) != len(c["models"])
-            or any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) or x in ("source_shape", "skewness", "exact") for x in c["models"])):
+            or any(not re.fullmatch(r"[A-Za-z0-9_-]+", x) or x in ("source_shape", "skewness", "exact", SYNOPSIS_ONLY) for x in c["models"])):
         raise ValueError("models must contain unique, safe saved-model directory names")
     rates = c.get("merge_rates", "1,0.8,0.6,0.4,0.2")
     c["merge_rates"] = [float(x) for x in rates.split(",") if x.strip()] if isinstance(rates, str) else list(rates)
@@ -273,9 +290,13 @@ def _write_queries(path, frame):
         path.with_suffix(".ids.csv"), index=False)
 
 
-def _java(c, method, model_dirs, shape, query, out, setup, rate=None, cutoffs=None, mode="gated"):
+def _java(c, method, model_dirs, shape, query, out, setup, rate=None, cutoffs=None, mode="gated", resources=None):
     args = [c["java"], "-cp", c["classpath"], MAIN_CLASS, "-mode", mode,
             "-queryFile", str(query), "-outFile", str(out), "-setupFile", str(setup)]
+    if resources is not None:
+        args += ["-resourceFile", str(resources)]
+    if c.get("raw_load", "eager") != "eager" and mode in ("gated", "exact"):
+        args += ["-rawLoad", c["raw_load"]]
     if method == "exact":
         args += ["-dataDir", c["data_dir"], "-numFile", str(c["num_files"])]
         return args
@@ -286,7 +307,9 @@ def _java(c, method, model_dirs, shape, query, out, setup, rate=None, cutoffs=No
         args += ["-modelPath", str(model_dirs[method]/"model.txt")]
     elif method == "source_shape":
         args += ["-shapeDir", str(shape/"native"), "-shapePacket", str(shape/"shape.bin")]
-    elif method != "skewness":
+    elif method == SYNOPSIS_ONLY and mode != "approx":
+        raise ValueError("synopsis_only runs only in approx mode")
+    elif method not in ("skewness", SYNOPSIS_ONLY):
         raise ValueError("Unknown setup: " + method)
     if mode == "gated":
         args += ["-dataDir", c["data_dir"], "-numFile", str(c["num_files"])]
@@ -296,15 +319,20 @@ def _java(c, method, model_dirs, shape, query, out, setup, rate=None, cutoffs=No
 def _run_java(c, method, models, shape, query, ids, folder, rate=None, cutoffs=None, mode="gated", parquet=False):
     folder.mkdir(parents=True, exist_ok=False)
     output, setup = folder/"answers.csv", folder/"setup.csv"
-    args = _java(c, method, models, shape, query, output, setup, rate, cutoffs, mode)
+    resources = folder/"resources.csv" if c.get("resource_metrics") else None
+    args = _java(c, method, models, shape, query, output, setup, rate, cutoffs, mode, resources)
     _json(folder/"command.json", dict(argv=args, query_file_has_truth=False))
+    before = resource.getrusage(resource.RUSAGE_CHILDREN)
     t0 = time.perf_counter()
     result = subprocess.run(args, capture_output=True, text=True)
     t1 = time.perf_counter()
+    after = resource.getrusage(resource.RUSAGE_CHILDREN)
     if result.returncode:
         (folder/"stdout.log").write_text(result.stdout)
         (folder/"stderr.log").write_text(result.stderr)
-        raise RuntimeError(f"{method} Java failed: {result.stderr[-3000:]}")
+        hint = ("; the JAR predates -resourceFile/-rawLoad, rebuild it or set resource_metrics=false"
+                if "unknown argument -r" in result.stderr else "")
+        raise RuntimeError(f"{method} Java failed{hint}: {result.stderr[-3000:]}")
     if parquet:
         pd.read_csv(output, float_precision="round_trip").to_parquet(folder/"answers.parquet", index=False)
     t2 = time.perf_counter()
@@ -318,9 +346,48 @@ def _run_java(c, method, models, shape, query, ids, folder, rate=None, cutoffs=N
     a["source_qId"] = np.asarray(ids, int)
     a["fromSynopsis"] = _syn(a)
     record = dict(java_s=t1-t0, parquet_s=t2-t1 if parquet else 0., total_s=t2-t0,
-                  setup=method, rate=rate, query_count=len(a), folder=str(folder))
+                  setup=method, rate=rate, query_count=len(a), folder=str(folder),
+                  # CPU of the JVM child (all threads, user+system), from the OS; the batch runs sequentially.
+                  child_cpu_user_s=after.ru_utime-before.ru_utime, child_cpu_sys_s=after.ru_stime-before.ru_stime)
+    record["child_cpu_s"] = record["child_cpu_user_s"] + record["child_cpu_sys_s"]
+    if resources is not None:
+        record.update({"jvm_"+k: v for k, v in read_resources(resources).items()})
     _json(folder/"timing.json", record)
     return a, record
+
+
+def read_resources(path):
+    """Java -resourceFile metric,value rows as a dict; numeric values as int, -1 meaning unavailable."""
+    out = {}
+    for metric, value in pd.read_csv(path, dtype=str).itertuples(index=False):
+        out[metric] = value if metric in _TEXT_RESOURCES else int(value)
+    return out
+
+
+def resource_summary(timed, node_vcpus):
+    """Median per-batch CPU, I/O, memory and raw-scan figures for one setup and merge rate."""
+    def med(col, scale=1.):
+        if col not in timed or timed[col].isna().all():
+            return np.nan
+        v = timed[col].astype(float)
+        v = v[v >= 0]  # -1 = not exposed by this platform
+        return float(v.median()/scale) if len(v) else np.nan
+    cpu = med("child_cpu_s")
+    out = dict(cpu_s=cpu, cpu_user_s=med("child_cpu_user_s"), cpu_sys_s=med("child_cpu_sys_s"),
+               vcpu_hours_used=cpu/3600 if np.isfinite(cpu) else np.nan,
+               node_vcpu_hours_allocated=float(timed.total_s.median())*node_vcpus/3600,
+               cpu_utilization=cpu/(float(timed.java_s.median())*node_vcpus) if np.isfinite(cpu) else np.nan,
+               jvm_process_cpu_s=med("jvm_process_cpu_ns", 1e9), setup_cpu_s=med("jvm_setup_cpu_ns", 1e9),
+               query_loop_cpu_s=med("jvm_query_loop_cpu_ns", 1e9), main_thread_cpu_s=med("jvm_main_thread_cpu_ns", 1e9),
+               gc_s=med("jvm_gc_ms", 1e3), peak_rss_mb=med("jvm_peak_rss_bytes", 2**20),
+               heap_peak_mb=med("jvm_heap_peak_bytes", 2**20),
+               logical_read_mb=med("jvm_proc_rchar", 2**20), device_read_mb=med("jvm_proc_read_bytes", 2**20),
+               raw_files_loaded=med("jvm_raw_files_loaded"), raw_bytes_loaded_mb=med("jvm_raw_bytes_loaded", 2**20),
+               raw_points_loaded=med("jvm_raw_points_loaded"), raw_load_s=med("jvm_raw_load_ns", 1e9),
+               raw_scans=med("jvm_raw_scans"), raw_points_scanned=med("jvm_raw_points_scanned"),
+               pruned_file_opens=med("jvm_raw_pruned_file_opens"),
+               pruned_raw_mb=med("jvm_raw_pruned_bytes", 2**20), pruned_points=med("jvm_raw_pruned_points"))
+    return out
 
 
 def _check_hashes(hashes):
@@ -377,6 +444,9 @@ def run_comparison(config) -> Path:
                  headline_latency="median whole-batch JVM + input/model loads + queries + CSV-to-Parquet seconds",
                  instrumented_query_latency="gateNs+synNs+rawNs; excludes per-request I/O and batch setup",
                  cache="raw loaded once per JVM; OS cache uncontrolled, no cache flush",
+                 resources=("child_cpu_s: getrusage(RUSAGE_CHILDREN) user+sys of each JVM; jvm_*: Java -resourceFile "
+                            "(process CPU, /proc/self/io rchar/read_bytes, VmHWM, raw-load and raw-scan accounting); "
+                            "pruned_*: files/bytes a per-file raw reader would touch for the same scans (model, not measured)"),
                  zero_policy="truth>0: abs(answer-truth)/truth; both zero:0; truth0/answer!=0:Infinity",
                  calibration="live Java scores; common original calibration IDs; identical empirical tied-prefix rule",
                  no_training=True, unchanged_H=True)
@@ -489,8 +559,9 @@ def run_comparison(config) -> Path:
                              out/"histogram_answers"/f"rate_{rid}", rate, mode="approx")
             test_H[rate] = a.answer.to_numpy(float)
         jobs = []
+        timed_methods = [*methods, *([SYNOPSIS_ONLY] if c["time_synopsis_only"] else [])]
         for repeat in range(c["repeats"]):
-            batch = [(m, r, i) for i, r in enumerate(rates) for m in methods] + [("exact", None, 0)]
+            batch = [(m, r, i) for i, r in enumerate(rates) for m in timed_methods] + [("exact", None, 0)]
             np.random.default_rng(c["seed"]+repeat+91273).shuffle(batch)
             jobs += [dict(repeat=repeat, setup=m, rate=r, rate_index=i) for m, r, i in batch]
         _json(out/"execution_order.json", jobs)
@@ -500,7 +571,8 @@ def run_comparison(config) -> Path:
             method, rate, rep = job["setup"], job["rate"], job["repeat"]
             a, record = _run_java(c, method, models, shape, out/"test_queries.csv", test_ids,
                                   out/"timed"/f"repeat_{rep}"/method/f"rate_{job['rate_index']}",
-                                  rate, cut_files.get(method), mode="exact" if method == "exact" else "gated", parquet=True)
+                                  rate, cut_files.get(method),
+                                  mode={"exact": "exact", SYNOPSIS_ONLY: "approx"}.get(method, "gated"), parquet=True)
             record["repeat"] = rep
             records.append(record)
             a["setup"], a["repeat"] = method, rep
@@ -518,17 +590,21 @@ def run_comparison(config) -> Path:
         if not np.array_equal(exact_answers, truth):
             raise ValueError("Exact baseline differs from stored truth; check dataset/raw/query identities")
         parity, summaries, enriched = [], [], []
-        for method in [*methods, "exact"]:
+        for method in [*timed_methods, "exact"]:
             for rate in ([None] if method == "exact" else rates):
                 group = all_answers[all_answers.setup == method]
                 if rate is not None:
                     group = group[np.isclose(group.mergeRate, rate, rtol=0, atol=1e-12)]
                 H = test_H[rates[0]] if rate is None else test_H[rate]
-                value = None if rate is None else float(cuts[(cuts.setup == method) & (cuts.mergeRate == rate)].cutoff.iloc[0])
+                value = (None if rate is None or method == SYNOPSIS_ONLY
+                         else float(cuts[(cuts.setup == method) & (cuts.mergeRate == rate)].cutoff.iloc[0]))
                 first = None
                 for repeat, part in group.groupby("repeat", sort=True):
                     part = part.sort_values("qId").copy()
-                    validate_answers(part, H, exact_answers, value, exact=method == "exact")
+                    validate_answers(part, H, exact_answers, value, exact=method == "exact",
+                                     synopsis_only=method == SYNOPSIS_ONLY)
+                    if method == SYNOPSIS_ONLY:
+                        part["fromSynopsis"] = True  # returned from H whatever the SA score said
                     semantic = part[["answer", "fromSynopsis", "errorScore", "cutoff"]].to_numpy()
                     if first is not None and not pd.DataFrame(semantic).equals(pd.DataFrame(first)):
                         raise ValueError("Answers/scores/decisions changed across timing repeats")
@@ -553,18 +629,25 @@ def run_comparison(config) -> Path:
                               gate_ms_per_query=float(group.gateNs.mean()/1e6), synopsis_ms_per_query=float(group.synNs.mean()/1e6),
                               raw_ms_per_query=float(group.rawNs.mean()/1e6), repeats=c["repeats"],
                               observed_within_target=(result["violation"] <= c["delta"]) if result["synopsis_queries"] else None)
-                if method == "exact":
+                result["raw_fallback_queries"] = result["queries"] - result["synopsis_queries"]
+                result.update(resource_summary(timed, c["node_vcpus"]))
+                if method in ("exact", SYNOPSIS_ONLY):
                     result["score_auc"] = np.nan
                 summaries.append(result)
         summary = pd.DataFrame(summaries)
         exact_seconds = float(summary.loc[summary.setup == "exact", "latency_s"].iloc[0])
         summary["speedup_vs_exact"] = exact_seconds/summary.latency_s
+        exact_row = summary[summary.setup == "exact"].iloc[0]
+        for col, name in (("cpu_s", "cpu_vs_exact"), ("raw_points_scanned", "points_scanned_vs_exact"),
+                          ("raw_bytes_loaded_mb", "raw_bytes_loaded_vs_exact"), ("pruned_raw_mb", "pruned_raw_vs_exact")):
+            base = exact_row[col]
+            summary[name] = summary[col]/base if np.isfinite(base) and base > 0 else np.nan
         summary.to_csv(out/"summary.csv", index=False)
         pd.concat(enriched, ignore_index=True).to_csv(out/"per_query.csv", index=False)
         pd.DataFrame(parity).to_csv(out/"parity.csv", index=False)
         costs = []
         store_bytes = sum(p.stat().st_size for p in [*source_files, *hists.values()])
-        for method in methods:
+        for method in methods:  # synopsis_only loads the same store as skewness
             model_bytes = sum((models[method]/f).stat().st_size for f in ("model.txt", "model.properties")) if method in models else 0
             aux = int(shape_info["auxiliary_bytes"]) if method == "source_shape" else 0
             for rate in rates:
@@ -594,6 +677,12 @@ def run_comparison(config) -> Path:
             "All arms use the same query geometry, H and Java calibration IDs/rule. No model was fitted.\n"
             "Check manifest.json model_provenance before making held-out/generalization claims.\n"
             "Raw data is loaded once per Java process and scanned for each exact/rejected query.\n"
+            "raw_load=lazy defers that load to the first rejected query (none if every query is accepted).\n"
+            "cpu_s is OS-measured JVM user+system CPU; vcpu_hours_used = cpu_s/3600; node_vcpu_hours_allocated =\n"
+            "latency_s x node_vcpus / 3600 (what a dedicated node is billed for). logical_read_mb is /proc rchar\n"
+            "(page cache included); device_read_mb is often ~0 on a warm cache or FUSE volume.\n"
+            "pruned_* is a model: files/bytes a per-file raw reader would open for the same rejected queries.\n"
+            "synopsis_only (if timed) is the original SynopsisLake path: every answer from H, no raw data.\n"
             "No OS cache flushing or future-risk guarantee. Training/construction/calibration are outside timed batches.\n",
             encoding="utf-8")
         with zipfile.ZipFile(out/"09b_comparison_results.zip", "w", zipfile.ZIP_DEFLATED) as z:

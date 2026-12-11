@@ -232,7 +232,18 @@ class SharedJavaComparisonTests(unittest.TestCase):
             self.assertTrue((saved.answer != saved.H).any())
             self.assertTrue((saved.answer == saved.truth).all())
             self.assertEqual(original, {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in original})
-            self.assertEqual((old / "summary.csv").read_text(), "preserve this completed run\n")
+            # Default eager loading with resource accounting: every gated arm read the raw data up front and
+            # scanned it once per rejected query; the CPU and raw-scan figures are real and consistent.
+            for row in summary.itertuples():
+                self.assertGreater(row.cpu_s, 0)
+                self.assertGreater(row.raw_files_loaded, 0)
+                self.assertEqual(row.raw_scans, row.raw_fallback_queries)
+                self.assertEqual(row.raw_points_scanned, row.raw_scans * row.raw_points_loaded)
+                self.assertLessEqual(row.pruned_points, row.raw_points_scanned)
+            self.assertEqual(float(summary.loc[summary.setup == "exact", "points_scanned_vs_exact"].iloc[0]), 1.0)
+            timing = pd.read_csv(result / "timing.csv")
+            self.assertTrue((timing.jvm_raw_load_mode == "eager").all())
+            self.assertTrue((timing.jvm_process_cpu_ns > 0).all())
             self.assertTrue((result / "protocol.json").is_file())
             self.assertTrue((result / "09b_comparison_results.zip").is_file())
             query_files = [result / "calibration_queries.csv", result / "test_queries.csv"]
@@ -280,6 +291,37 @@ class SharedJavaComparisonTests(unittest.TestCase):
             self.assertTrue((learned.rawNs == 0).all())
             np.testing.assert_allclose(learned.answer, learned.H, rtol=0, atol=1e-8)
             self.assertTrue((learned.answer != learned.truth).all())
+
+    def test_lazy_raw_load_skips_raw_io_when_every_query_is_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = _fixture(root)
+            config = self.config(root, fixture)
+            config.update(eps="1.0", raw_load="lazy", time_synopsis_only="true")
+            result = Path(comparison.run_comparison(config))
+            summary = pd.read_csv(result / "summary.csv")
+            self.assertEqual(set(summary.setup),
+                             {"skewness", "v1", "v1_no_skew", "source_shape", "exact", "synopsis_only"})
+            learned = summary[summary.setup.isin(["v1", "v1_no_skew"])]
+            self.assertTrue((learned.coverage == 1).all())
+            for frame in (learned, summary[summary.setup == "synopsis_only"]):
+                self.assertTrue((frame.raw_scans == 0).all())
+                self.assertTrue((frame.raw_files_loaded == 0).all())
+                self.assertTrue((frame.raw_bytes_loaded_mb == 0).all())
+                self.assertTrue((frame.raw_bytes_loaded_vs_exact == 0).all())
+            original = summary[summary.setup == "synopsis_only"]
+            self.assertTrue((original.coverage == 1).all())
+            self.assertTrue(original.score_auc.isna().all())
+            exact = summary[summary.setup == "exact"].iloc[0]
+            self.assertEqual(exact.raw_scans, exact.queries)
+            self.assertGreater(exact.raw_bytes_loaded_mb, 0)
+            self.assertGreater(exact.raw_load_s, 0)
+            rows = pd.read_csv(result / "per_query.csv")
+            only = rows[rows.setup == "synopsis_only"]
+            self.assertTrue(only.fromSynopsis.all())
+            np.testing.assert_allclose(only.answer, only.H, rtol=0, atol=1e-8)
+            timing = pd.read_csv(result / "timing.csv")
+            self.assertTrue((timing[timing.setup != "synopsis_only"].jvm_raw_load_mode == "lazy").all())
 
     def test_model_training_seed_must_match_the_inherited_split(self):
         with tempfile.TemporaryDirectory() as tmp:
