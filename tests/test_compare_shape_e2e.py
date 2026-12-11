@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -361,3 +362,54 @@ class SharedJavaComparisonTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ReviewZipOnVolumeTests(unittest.TestCase):
+    """A Unity Catalog volume refuses the seeks a ZIP writer makes, so the archive must be built off the volume."""
+
+    def _run_folder(self, root, status="failed"):
+        out = root / "run"
+        (out / "batches").mkdir(parents=True)
+        for name in ("summary.csv", "per_query.csv", "timing.csv", "README.txt"):
+            (out / name).write_text(name + "\n")
+        (out / "batches" / "timing.json").write_text("{}")
+        (out / comparison.REVIEW_ZIP).write_bytes(b"PK partial")  # left by the failed write
+        (out / "manifest.json").write_text(json.dumps(dict(
+            status=status, finished_utc="2026-12-11T00:00:00+00:00", error="[Errno 5] Input/output error")))
+        return out
+
+    def test_archive_is_never_written_in_place_on_the_output_folder(self):
+        import zipfile
+        real = zipfile.ZipFile
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_folder(Path(tmp))
+
+            def volume_zip(file, mode="r", *args, **kwargs):
+                if mode == "w" and Path(file).resolve().is_relative_to(out.resolve()):
+                    raise OSError(5, "Input/output error")
+                return real(file, mode, *args, **kwargs)
+
+            with mock.patch.object(comparison.zipfile, "ZipFile", side_effect=volume_zip):
+                dest = comparison.package_results(out)
+            with real(dest) as z:
+                self.assertIsNone(z.testzip())
+                self.assertIn("summary.csv", z.namelist())
+                self.assertIn("batches/timing.json", z.namelist())
+                self.assertFalse(any(n.endswith(".zip") for n in z.namelist()))
+
+    def test_a_run_that_failed_only_while_packaging_is_recovered(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_folder(Path(tmp))
+            dest = comparison.repackage_failed_run(out)
+            state = json.loads((out / "manifest.json").read_text())
+            self.assertEqual(state["status"], "complete")
+            self.assertIn("Errno 5", state["packaging_retry_after_error"])
+            self.assertTrue(dest.is_file())
+
+    def test_an_unfinished_run_is_not_marked_complete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = self._run_folder(Path(tmp))
+            (out / "summary.csv").unlink()
+            with self.assertRaises(RuntimeError):
+                comparison.repackage_failed_run(out)
+            self.assertEqual(json.loads((out / "manifest.json").read_text())["status"], "failed")
