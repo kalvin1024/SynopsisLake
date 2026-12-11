@@ -15,6 +15,7 @@ import json
 import math
 import os
 import platform
+import resource
 from pathlib import Path
 import shutil
 import struct
@@ -333,9 +334,11 @@ def _java(c, classpath, folder, method, query_file, *, seed=None, repeat=None,
         arguments += ["-dataDir", str(data_dir), "-numFile", str(n_files)]
     command = [c["java"], "-cp", classpath, "sigspatial25.RegionBudgetQueryExp", *arguments]
     _json(folder/"command.json", command)
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
     begin = time.perf_counter()
     result = subprocess.run(command, capture_output=True, text=True)
     java_end = time.perf_counter()
+    used = resource.getrusage(resource.RUSAGE_CHILDREN)
     (folder/"stdout.log").write_text(result.stdout); (folder/"stderr.log").write_text(result.stderr)
     if result.returncode:
         raise RuntimeError(method+" Java execution failed: "+result.stderr[-3500:])
@@ -345,7 +348,9 @@ def _java(c, classpath, folder, method, query_file, *, seed=None, repeat=None,
     record = dict(method=method, seed=seed, repeat=repeat, java_s=java_end-begin,
         parquet_s=ended-java_end, total_s=ended-begin, answers=str(output), setup=str(setup),
         raw_scan_s=float(frame.rawNs.sum()/1e9),gate_compute_s=float(frame.gateNs.sum()/1e9),
-        synopsis_compute_s=float(frame.synNs.sum()/1e9))
+        synopsis_compute_s=float(frame.synNs.sum()/1e9),
+        # OS-measured CPU (user+system, all threads) of this JVM; batches run one at a time.
+        cpu_s=(used.ru_utime-usage.ru_utime)+(used.ru_stime-usage.ru_stime))
     _json(folder/"timing.json", record)
     return frame, record
 
@@ -716,6 +721,9 @@ def _evaluate_dataset(c,info,classpath,methods):
             exact_batch_median_s=exact_time,seconds_saved_vs_exact=exact_time-total,speedup_vs_exact=exact_time/total,
             raw_load_median_s=float(np.median(raw_load)),payload_load_median_s=float(payload_load.median()) if len(payload_load) else 0.,
             raw_scan_batch_mean_s=float(group.raw_scan_s.mean()),gate_compute_batch_mean_s=float(group.gate_compute_s.mean()),
+            cpu_median_s=float(group.cpu_s.median()),vcpu_hours_used=float(group.cpu_s.median())/3600,
+            exact_cpu_median_s=float(timing.loc[timing.method.eq("exact"),"cpu_s"].median()),
+            raw_fallback_queries=int((~accepted).sum()),raw_points_scanned=int((~accepted).sum())*int(info["raw_rows"]),
             raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],
             answer_source="fine histogram F" if method=="fine_direct" else "raw exact" if method=="exact" else "original H")
         if method!="exact":

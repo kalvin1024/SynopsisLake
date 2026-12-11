@@ -16,6 +16,7 @@ import predictor.PointScanCounter;
 import predictor.PredictorFactory;
 import predictor.QueryFile;
 import predictor.RawRangeCounter;
+import predictor.ScanAccountingRawCounter;
 import predictor.SynopsisStore;
 import predictor.SourceShapePredictor;
 import predictor.SourceAugmentedLearnedPredictor;
@@ -49,6 +50,11 @@ import predictor.SourceAugmentedLearnedPredictor;
  *   -mode exact|approx|gated   exact: answer every query from the raw data (-dataDir, -numFile, -queryFile only;
  *                         no run folder, model or cutoff needed). approx: synopsis only. gated: synopsis, raw for
  *                         rejected queries (same as -rawFallback true). Default: approx, or gated with -rawFallback.
+ *   -resourceFile FILE    optional metric,value CSV: process and main-thread CPU, setup vs query-loop CPU, GC,
+ *                         /proc/self/io read counters, peak RSS and heap, and raw-data accounting (points and bytes
+ *                         loaded, exact scans, points scanned, and the files/bytes a per-file reader would touch)
+ *   -rawLoad eager|lazy   eager (default, the published behaviour) reads all raw files before the first query;
+ *                         lazy reads them at the first query that needs the raw data, and never if none does
  *   -rawFallback true     read the raw points (-dataDir with 0..numFile-1.csv, -numFile) for queries the gate
  *                         rejects; otherwise those queries return the synopsis estimate with fromSynopsis=false
  */
@@ -57,6 +63,7 @@ public class ApproxQueryExp {
 	public static void main(String[] args) throws IOException {
 		String runDir = null, queryFile = null, outFile = "approx.csv", modelPath = null, propsPath = null;
 		String cutoffsPath = null, planQueryFile = null, dataDir = null, shapeDir = null, shapePacket = null, setupFile = null;
+		String resourceFile = null, rawLoad = null;
 		Double cutoff = null, mergeRate = null;
 		double eps = 0.10, delta = 0.05, minCoverage = 0.01, minExact = 10;
 		boolean plan = false, rawFallback = false, augmentShape = false;
@@ -80,6 +87,8 @@ public class ApproxQueryExp {
 			case "-shapeDir": shapeDir = v; break;
 			case "-shapePacket": shapePacket = v; break;
 			case "-setupFile": setupFile = v; break;
+			case "-resourceFile": resourceFile = v; break;
+			case "-rawLoad": rawLoad = v; break;
 			case "-augmentShape": augmentShape = Boolean.parseBoolean(v); break;
 			case "-cutoffs": cutoffsPath = v; break;
 			case "-cutoff": cutoff = Double.valueOf(v); break;
@@ -105,8 +114,10 @@ public class ApproxQueryExp {
 		} else if ("approx".equals(mode)) {
 			rawFallback = false;
 		}
+		rawLoad = ResourceReport.rawLoadMode(rawLoad);
+		ResourceReport report = resourceFile == null ? null : new ResourceReport();
 		if ("exact".equals(mode)) {
-			runExact(queryFile, outFile, dataDir, numFile, setupFile);
+			runExact(queryFile, outFile, dataDir, numFile, setupFile, resourceFile, rawLoad, report);
 			return;
 		}
 		if (runDir == null || queryFile == null) {
@@ -177,14 +188,16 @@ public class ApproxQueryExp {
 		setup.add("merge_rate_selection_or_planning," + (System.nanoTime() - stageStart));
 
 		RawRangeCounter raw = null;
+		ScanAccountingRawCounter accounted = null;
 		stageStart = System.nanoTime();
 		if (rawFallback) {
-			List<String> files = new ArrayList<String>();
-			String d = dataDir.endsWith("/") ? dataDir : dataDir + "/";
-			for (int f = 0; f < numFile; f++) {
-				files.add(d + f + ".csv");
+			List<String> files = rawFiles(dataDir, numFile);
+			if (report == null && rawLoad.equals("eager")) {
+				raw = PointScanCounter.fromFiles(files); // the published path, untouched
+			} else {
+				accounted = rawLoad.equals("lazy") ? ScanAccountingRawCounter.lazy(files) : ScanAccountingRawCounter.eager(files);
+				raw = accounted;
 			}
-			raw = PointScanCounter.fromFiles(files);
 		}
 		setup.add("raw_points_load," + (System.nanoTime() - stageStart));
 		stageStart = System.nanoTime();
@@ -199,6 +212,9 @@ public class ApproxQueryExp {
 		stageStart = System.nanoTime();
 		List<double[]> queries = QueryFile.load(queryFile);
 		setup.add("query_file_load," + (System.nanoTime() - stageStart));
+		if (report != null) {
+			report.endSetup();
+		}
 		int fromSynopsis = 0;
 		stageStart = System.nanoTime();
 		try (FileWriter out = new FileWriter(outFile)) {
@@ -224,22 +240,42 @@ public class ApproxQueryExp {
 		}
 		setup.add("answer_and_csv_output_loop," + (System.nanoTime() - stageStart));
 		writeSetup(setupFile, setup);
+		if (report != null) {
+			report.put("mode", rawFallback ? "gated" : "approx");
+			report.put("queries", queries.size());
+			report.put("synopsis_answers", fromSynopsis);
+			report.raw(accounted, rawFallback ? rawLoad : "none");
+			report.write(resourceFile);
+		}
 		System.out.println(String.format(Locale.ROOT, "%d queries, %.1f%% answered from the synopsis; wrote %s",
 				queries.size(), 100.0 * fromSynopsis / Math.max(1, queries.size()), outFile));
 	}
 
-	private static void runExact(String queryFile, String outFile, String dataDir, int numFile, String setupFile) throws IOException {
-		if (queryFile == null || dataDir == null) {
-			throw new IllegalArgumentException("-mode exact needs -queryFile and -dataDir");
-		}
+	private static List<String> rawFiles(String dataDir, int numFile) {
 		List<String> files = new ArrayList<String>();
 		String d = dataDir.endsWith("/") ? dataDir : dataDir + "/";
 		for (int f = 0; f < numFile; f++) {
 			files.add(d + f + ".csv");
 		}
+		return files;
+	}
+
+	private static void runExact(String queryFile, String outFile, String dataDir, int numFile, String setupFile,
+			String resourceFile, String rawLoad, ResourceReport report) throws IOException {
+		if (queryFile == null || dataDir == null) {
+			throw new IllegalArgumentException("-mode exact needs -queryFile and -dataDir");
+		}
+		List<String> files = rawFiles(dataDir, numFile);
 		List<String> setup = new ArrayList<String>();
 		long stageStart = System.nanoTime();
-		PointScanCounter raw = PointScanCounter.fromFiles(files);
+		RawRangeCounter raw;
+		ScanAccountingRawCounter accounted = null;
+		if (report == null && rawLoad.equals("eager")) {
+			raw = PointScanCounter.fromFiles(files); // the published path, untouched
+		} else {
+			accounted = rawLoad.equals("lazy") ? ScanAccountingRawCounter.lazy(files) : ScanAccountingRawCounter.eager(files);
+			raw = accounted;
+		}
 		setup.add("raw_points_load," + (System.nanoTime() - stageStart));
 		stageStart = System.nanoTime();
 		GatedRangeQuery gate = GatedRangeQuery.exact(raw);
@@ -251,6 +287,9 @@ public class ApproxQueryExp {
 		stageStart = System.nanoTime();
 		List<double[]> queries = QueryFile.load(queryFile);
 		setup.add("query_file_load," + (System.nanoTime() - stageStart));
+		if (report != null) {
+			report.endSetup();
+		}
 		stageStart = System.nanoTime();
 		try (FileWriter out = new FileWriter(outFile)) {
 			out.write("qId,mergeRate,answer,fromSynopsis,estRelError,errorScore,cutoff,gateNs,synNs,rawNs,exact,relErr\n");
@@ -270,6 +309,13 @@ public class ApproxQueryExp {
 		}
 		setup.add("answer_and_csv_output_loop," + (System.nanoTime() - stageStart));
 		writeSetup(setupFile, setup);
+		if (report != null) {
+			report.put("mode", "exact");
+			report.put("queries", queries.size());
+			report.put("synopsis_answers", 0);
+			report.raw(accounted, rawLoad);
+			report.write(resourceFile);
+		}
 		System.out.println(String.format(Locale.ROOT, "%d queries answered exactly from the raw data; wrote %s",
 				queries.size(), outFile));
 	}

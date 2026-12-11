@@ -105,6 +105,10 @@ DEFAULTS = {
     "shape_packet_budget": "49152",  # child packet cap; native metadata is charged separately
     "chunk_size": "250000",
     "output_root": "",              # unique 09b-... run under <run_dir>/compare by default
+    "resource_metrics": "true",     # CPU, /proc I/O, peak memory and raw-scan accounting per batch
+    "raw_load": "eager",            # eager = published behaviour; lazy = read raw data only at the first fallback
+    "time_synopsis_only": "false",  # also time the original SynopsisLake path (H for every query, no raw data)
+    "node_vcpus": "",               # vCPUs of the node for allocated vCPU-hours; default os.cpu_count()
 }
 try:
     for name, value in DEFAULTS.items():
@@ -136,6 +140,8 @@ print("Models:", config["models"], "| source shape:", config["shape_enabled"])
 print("Split seed:", config["seed"], "| declared model training seed:", config["model_training_seed"])
 print("Error limit:", config["eps"], "| accepted-risk target:", config["delta"])
 print("Queries:", config["n_queries"], "| timing repeats:", config["repeats"])
+print("Resource metrics:", config["resource_metrics"], "| raw load:", config["raw_load"],
+      "| time synopsis-only:", config["time_synopsis_only"])
 print("Every method will use the same selected test IDs, original H and common Java calibration.")
 
 # Read-only, shallow inventory: names are candidates, not evidence of matching data or model provenance.
@@ -205,6 +211,27 @@ def show(table):
 summary = pd.read_csv(result_dir / "summary.csv")
 show(summary)
 print("Full results:", result_dir / "summary.csv")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Latency, CPU and I/O by setup
+# MAGIC
+# MAGIC Medians over timing repeats. `cpu_s` is the OS-measured CPU of the Java process (all threads);
+# MAGIC `vcpu_hours_used` = `cpu_s`/3600 and `node_vcpu_hours_allocated` = latency × node vCPUs / 3600.
+# MAGIC `raw_bytes_loaded_mb` and `raw_points_scanned` are the raw-data work; with `raw_load=eager` every gated
+# MAGIC run loads all raw files, so I/O savings appear only with `raw_load=lazy` or in `pruned_raw_mb`, which models a
+# MAGIC per-file reader that opens only the raw files meeting each rejected query. `logical_read_mb` is `/proc` `rchar`.
+
+# COMMAND ----------
+
+resource_columns = [c for c in (
+    "setup", "merge_rate", "coverage", "violation", "raw_fallback_queries", "latency_s", "speedup_vs_exact",
+    "cpu_s", "cpu_vs_exact", "vcpu_hours_used", "node_vcpu_hours_allocated", "query_loop_cpu_s",
+    "raw_bytes_loaded_mb", "raw_load_s", "raw_scans", "raw_points_scanned", "points_scanned_vs_exact",
+    "pruned_raw_mb", "pruned_raw_vs_exact", "logical_read_mb", "device_read_mb", "peak_rss_mb", "gc_s")
+    if c in summary]
+show(summary[resource_columns])
 print("Per-query records:", result_dir / "per_query.csv")
 
 # COMMAND ----------
