@@ -17,6 +17,7 @@ import platform
 import re
 import resource
 import shutil
+import tempfile
 import subprocess
 import time
 from uuid import uuid4
@@ -685,16 +686,63 @@ def run_comparison(config) -> Path:
             "synopsis_only (if timed) is the original SynopsisLake path: every answer from H, no raw data.\n"
             "No OS cache flushing or future-risk guarantee. Training/construction/calibration are outside timed batches.\n",
             encoding="utf-8")
-        with zipfile.ZipFile(out/"09b_comparison_results.zip", "w", zipfile.ZIP_DEFLATED) as z:
-            for p in sorted(out.rglob("*")):
-                if p.is_file() and p.suffix != ".zip":
-                    z.write(p, str(p.relative_to(out)))
+        package_results(out)
         print("Completed:", out)
         return out
     except BaseException as exc:
         state.update(status="failed", error=str(exc))
         _json(out/"manifest.json", state)
         raise
+
+
+REVIEW_ZIP = "09b_comparison_results.zip"
+
+
+def package_results(out):
+    """Write the review ZIP for a finished run folder and return its path.
+
+    ZIP writing seeks back to fill in each entry's header, and Unity Catalog volumes (FUSE) do not support those
+    random writes (EIO/EOPNOTSUPP). The archive is built on local disk and then copied onto the volume in one
+    sequential write.
+    """
+    out = Path(out)
+    descriptor, name = tempfile.mkstemp(suffix=".zip")
+    os.close(descriptor)
+    local = Path(name)
+    try:
+        with zipfile.ZipFile(local, "w", zipfile.ZIP_DEFLATED) as z:
+            for p in sorted(out.rglob("*")):
+                if p.is_file() and p.suffix != ".zip":
+                    z.write(p, str(p.relative_to(out)))
+        dest = out/REVIEW_ZIP
+        dest.unlink(missing_ok=True)  # e.g. a partial archive left by an earlier failed write
+        with local.open("rb") as src, dest.open("wb") as target:
+            shutil.copyfileobj(src, target, 1 << 20)
+        with zipfile.ZipFile(dest) as check:
+            if check.testzip() is not None:
+                raise OSError("Review ZIP copied onto the output folder is corrupt: " + str(dest))
+        return dest
+    finally:
+        local.unlink(missing_ok=True)
+
+
+def repackage_failed_run(out):
+    """Recover a run whose comparison finished but whose review ZIP failed to write (e.g. Errno 5 on a volume).
+
+    Only a run whose results are all present and whose recorded error came from packaging is marked complete again.
+    """
+    out = Path(out)
+    manifest = out/"manifest.json"
+    state = json.loads(manifest.read_text())
+    if state.get("status") == "failed":
+        missing = [f for f in ("summary.csv", "per_query.csv", "timing.csv", "README.txt") if not (out/f).is_file()]
+        if missing or "finished_utc" not in state:
+            raise RuntimeError("This run did not finish its comparison; rerun it instead. Missing: " + ", ".join(missing))
+        state.update(status="complete", packaging_retry_after_error=state.pop("error", ""))
+        _json(manifest, state)
+    elif state.get("status") != "complete":
+        raise RuntimeError("Run status is " + str(state.get("status")) + "; only finished runs can be packaged")
+    return package_results(out)
 
 
 def main(argv=None):
