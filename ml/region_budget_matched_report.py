@@ -9,6 +9,10 @@ METHOD_LABELS = {
     "source_shape": "H + Source Shape",
     "fine_reference": "H + fine-grid reference",
     "fine_direct": "Fine grid, direct answer",
+    "arm_direct": "ARM direct, no gate",
+    "source_shape_direct": "Source Shape direct, no gate",
+    "source_shape_direct_gate": "Source Shape direct, disagreement gate",
+    "fine_direct_no_gate": "Fine grid direct, no gate",
     "exact": "Always exact",
 }
 DATASET_LABELS = {"authors_range": "Authors’ Range", "europe_range": "Europe"}
@@ -120,10 +124,18 @@ def write_report(root, summary, delta):
             f"{row.seconds_saved_vs_exact:.2f}",
         ]
         lines.append("| " + " | ".join(cells) + " |")
+    expanded = summary.method.eq("source_shape_direct").any()
+    description = (
+        "The H gates return the original merged estimate when accepted. Source Shape Direct returns R, "
+        "and Fine Grid Direct returns F. Ungated rows have full coverage and run once per timing repeat. "
+        if expanded else
+        "Both H methods return the original merged estimate when accepted. The direct method returns its "
+        "fine-grid estimate. "
+    )
     (root / "paper_table.md").write_text(
         "# Held-out region results at the Source Shape storage budgets\n\n"
-        "Both H methods return the original merged estimate when accepted. The direct method returns its "
-        "fine-grid estimate. Scores use frozen west calibration and fresh east queries. Violation rate is "
+        + description +
+        "Scores use frozen west calibration and fresh east queries. Violation rate is "
         "the fraction of accepted estimates whose relative error exceeds 25%. Zero accepts leave that rate "
         "undefined. Always exact scans every query and has no approximate accepts. Batch time is the median "
         "of the Java timing repeats, including artifact loading, scoring, actual fallback and output conversion. "

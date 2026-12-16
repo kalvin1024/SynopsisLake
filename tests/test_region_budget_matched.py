@@ -4,12 +4,13 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
 from ml import region_budget_comparison as comparison
-from ml.region_budget_matched_inputs import _fresh_test_ids
+from ml.region_budget_matched_inputs import _fresh_test_ids, verify_matched_archive
 
 
 class FreshEasternHoldoutTests(unittest.TestCase):
@@ -110,6 +111,55 @@ class SelectedMethodsPreparationTests(unittest.TestCase):
                 self.assertEqual(set(roles[roles.eq("previous_test")].index), set(previous_ids))
                 self.assertFalse(roles.eq("train").any())
             self.assertLess(info["budget_floor"], 1_000)
+
+
+class SourceShapeDirectOrchestrationTests(unittest.TestCase):
+    def test_opt_in_canonicalizes_methods_without_changing_legacy_selection(self):
+        config = {"datasets": [{"dataset": "fixture"}], "prior_results_zip": "prior.zip",
+                  "dataset_budget_bytes": {"fixture": 1000}}
+        original = comparison._config(config)
+        expanded = comparison._config(dict(config, methods=list(reversed(comparison.DIRECT_MATCHED_METHODS))))
+        self.assertEqual(tuple(original["methods"]), comparison.MATCHED_METHODS)
+        self.assertEqual(tuple(expanded["methods"]), comparison.DIRECT_MATCHED_METHODS)
+        with self.assertRaises(ValueError):
+            comparison._config(dict(config, methods=["source_shape_direct"]))
+        with self.assertRaises(ValueError):
+            comparison._config(dict(config, matched_results_zip="matched.zip"))
+
+    def test_direct_methods_charge_only_the_files_they_read_and_reuse_the_fine_grid(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            payload = Path(tmp)
+            native = payload / "source_shape" / "native"
+            native.mkdir(parents=True)
+            (payload / "H.hist").write_bytes(b"H" * 29)
+            (native / "src_0.hist").write_bytes(b"S" * 17)
+            (native / "src_0-moments.bin").write_bytes(b"M" * 19)
+            (native.parent / "shape.bin").write_bytes(b"C" * 31)
+            (payload / "fine_direct.counts").write_bytes(b"F" * 97)
+            gate = payload / "gate.bin"
+            gate.write_bytes(b"G" * comparison.GATE_BYTES)
+            info = dict(payload=payload, dataset="fixture", actual_rate=.211)
+            budget = 200
+
+            direct, files = comparison._payload_cost(info, "source_shape_direct", None, None, budget)
+            gated, _ = comparison._payload_cost(info, "source_shape_direct_gate", 0, gate, budget)
+            fine, _ = comparison._payload_cost(info, "fine_direct_no_gate", None, None, budget)
+            self.assertEqual(direct["used_bytes"], 17 + 19 + 31)
+            self.assertEqual(gated["used_bytes"] - direct["used_bytes"], 29 + comparison.GATE_BYTES)
+            self.assertEqual(fine["used_bytes"], 97)
+            self.assertEqual({r["component"] for r in files}, {"source_summary_bytes", "ss_packet_bytes"})
+            self.assertNotIn("answerHist", comparison._paths(info, "source_shape_direct", None))
+            self.assertEqual(comparison._paths(info, "source_shape_direct", None)["mergeRate"], .211)
+            self.assertEqual(comparison._paths(info, "fine_direct_no_gate", None),
+                             comparison._paths(info, "fine_direct", 0))
+
+    def test_common_cap_archive_is_not_accepted_as_notebook_24_archive(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            contaminated = Path(tmp) / "common-cap.zip"
+            with ZipFile(contaminated, "w") as archive:
+                archive.writestr("manifest.json", '{"status":"complete","no_target_label_tuning":true,"config":{}}')
+            with self.assertRaisesRegex(ValueError, "completed notebook-24"):
+                verify_matched_archive(dict(matched_results_zip=str(contaminated)), [], {})
 
 
 if __name__ == "__main__":
