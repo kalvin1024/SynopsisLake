@@ -17,7 +17,9 @@ Scales: native (1x), 1.5x, 2x, and the largest scale whose sources fit SS's per-
 
 Every row is evaluated on notebook 24's 2,000 fresh eastern queries. "No gate" accepts every answer. The optional
 count-interval gate is notebook 23's fine-direct score applied to the fractional ARM cells (a heuristic, not a
-bound); its cutoff uses only western calibration queries, per seed, with the team's choose_cutoff rule.
+bound; unlike region_budget_histogram.query_interval, a zero answer scores 0 even when touched cells hold mass);
+its cutoff uses only western calibration queries, per seed, with the team's choose_cutoff rule.
+Entry point: ml/notebooks/27_finer_source_arm.py. Results and reading: docs/finer_source_arm.md.
 """
 from __future__ import annotations
 

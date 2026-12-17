@@ -1,20 +1,10 @@
 # Databricks notebook source
-# /// script
-# [tool.databricks.environment]
-# environment_version = "6"
-# dependencies = [
-#   "pyarrow",
-#   "scipy",
-#   "pandas",
-#   "numpy",
-#   "scikit-learn",
-#   "lightgbm",
-# ]
-# ///
 # MAGIC %md
-# MAGIC # 25 · Finer per-file histograms through ARM, at Source Shape's storage
+# MAGIC # 27 · Finer per-file histograms through ARM, at Source Shape's storage
 # MAGIC
-# MAGIC Reviewer question: Source Shape gives most source cells three 2×2 child counts, which looks like a per-file histogram twice as fine per side. If the lake spent the same bytes on finer per-file histograms and kept ARM, would the merged answers be as good?
+# MAGIC Reviewer question: Source Shape gives most source cells three 2×2 child
+# MAGIC counts, which looks like a per-file histogram twice as fine per side. If the lake spent the same bytes on finer
+# MAGIC per-file histograms and kept ARM, would the merged answers be as good?
 # MAGIC
 # MAGIC For each scale (native, 1.5×, 2×, and the largest scale whose sources fit Source Shape's per-file bytes), the
 # MAGIC unchanged logger `ErrorPredictionLogExp` (default mode, as in the team's `ml_xy` job) builds every source histogram
@@ -32,7 +22,9 @@
 # MAGIC count-interval gate is calibrated on western queries only. The first row rebuilds H and must reproduce the paper's
 # MAGIC "H, no gate" count (1,027 on Authors' Range, 683 on Europe), or the notebook stops.
 # MAGIC
-# MAGIC **Compute:** Serverless works (it includes Java 17 and `javac`), as does any classic cluster with a JDK. Each dataset makes about 14 logger runs: Authors' Range (10.5M points) took under 2 minutes on Serverless, Europe (38.7M points) takes longer. `dataset` runs both by default; set it to one name to run only that dataset.
+# MAGIC **Compute:** Serverless works (it includes Java 17 and `javac`), as does any classic cluster with a JDK. Each
+# MAGIC dataset makes about 14 logger runs: Authors' Range (10.5M points) took under 2 minutes on Serverless, Europe
+# MAGIC (38.7M points) takes longer. `dataset` runs both by default; set it to one name to run only that dataset.
 
 # COMMAND ----------
 
