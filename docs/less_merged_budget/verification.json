@@ -1,0 +1,36 @@
+{
+  "authors_range": {
+    "notebook26_sha256": "da64deef26862a012eac2f41625fbceafee03b14b79d5c390cd3bdfccef7104e",
+    "notebook25_inner_sha256": "59524f31bfa38e7fd0d74e30f8fb77ddfdeeb95ca81409f4f516a69ecffdd1ed",
+    "verified_members": 14,
+    "queries": 2000,
+    "min_exact": 1,
+    "query_rows": 48000,
+    "grids": 18,
+    "matched_logger_exports": 18,
+    "timed_batches": 24,
+    "meta_exact_scan_verified": true,
+    "min_ungated_arm_risk": 0.3865,
+    "test_geometry_sha256": "a0714f6f4e1af086ea49b23be22a0350f3103a764c54fad072cc2c5e7acbf6c7",
+    "test_id_mapping_sha256": "7920caed800b2941e49cdc2a4030329ab4413cb9eaf47bada90cd63500678906",
+    "java": "openjdk version \"17.0.21.1\" 2026-11-17 LTS",
+    "completed_utc": "2026-12-17T17:33:24.089163+00:00"
+  },
+  "europe_range": {
+    "notebook26_sha256": "01117ba6e3e847430bd6fa61baf12adde410bd4f8ee9124a68f4439ff84841dc",
+    "notebook25_inner_sha256": "3f9668bc9e19a433e92c335f1bae4fc1f184c5e249ceec9cd078e9e4537be9cd",
+    "verified_members": 14,
+    "queries": 2000,
+    "min_exact": 60,
+    "query_rows": 140000,
+    "grids": 64,
+    "matched_logger_exports": 61,
+    "timed_batches": 33,
+    "meta_exact_scan_verified": true,
+    "min_ungated_arm_risk": 0.0845,
+    "test_geometry_sha256": "c4d585d88053da2604d1bcb9fbca833f8e848c1405e2526ca5360fe806fabb94",
+    "test_id_mapping_sha256": "e610323372088700bb4551e5c747717ea44209ec02836776d08ded0ca9bbf082",
+    "java": "openjdk version \"17.0.21.1\" 2026-11-17 LTS",
+    "completed_utc": "2026-12-17T17:24:53.187628+00:00"
+  }
+}

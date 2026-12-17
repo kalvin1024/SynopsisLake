@@ -1,0 +1,7 @@
+dataset,seed,used_bytes,accepted,fallback,violations,violations_prevented,coverage,risk
+authors_range,0,403472,1996,4,18,0,0.998,0.009018036072144289
+authors_range,1,403472,2000,0,18,0,1.0,0.009
+authors_range,2,403472,2000,0,18,0,1.0,0.009
+europe_range,0,2609480,1998,2,0,0,0.999,0.0
+europe_range,1,2609480,1997,3,0,0,0.9985,0.0
+europe_range,2,2609480,1998,2,0,0,0.999,0.0
