@@ -81,6 +81,56 @@ public class RegionBudgetQueryExpTest {
         assertEquals(2, value(changed, 3), 0);
     }
 
+    private static java.util.Map<String, String> metrics(Path file) throws Exception {
+        java.util.Map<String, String> m = new java.util.HashMap<String, String>();
+        for (String line : Files.readAllLines(file).subList(1, Files.readAllLines(file).size())) {
+            String[] kv = line.split(",", 2); m.put(kv[0], kv[1]);
+        }
+        return m;
+    }
+
+    @Test
+    public void lazyRawLoadReadsNothingWhenEveryAnswerIsAcceptedAndMatchesEagerOtherwise() throws Exception {
+        Path root = Files.createTempDirectory("region-budget-lazy-");
+        Path f = fine(root);
+        raw(root, ".3\t.3\n.4\t.4\n1.5\t1.5\n");
+        Path accepted = query(root, "accepted.csv", "0,1,0,1\n");
+        String[] none = run(root, "lazy_none", "fine_direct", "-finePath", f.toString(), "-queryFile", accepted.toString(),
+                "-cutoff", "Infinity", "-dataDir", root.toString(), "-numFile", "1", "-rawLoad", "lazy",
+                "-resourceFile", root.resolve("lazy_none-res.csv").toString());
+        assertEquals("true", none[4]); assertEquals(0, value(none, 10), 0);
+        java.util.Map<String, String> m = metrics(root.resolve("lazy_none-res.csv"));
+        assertEquals("lazy", m.get("raw_load_mode"));
+        assertEquals("0", m.get("raw_files_loaded")); assertEquals("0", m.get("raw_bytes_loaded"));
+        assertEquals("0", m.get("raw_scans")); assertEquals("0", m.get("raw_load_ns"));
+        String stages = new String(Files.readAllBytes(root.resolve("lazy_none-setup.csv")), StandardCharsets.UTF_8);
+        assertTrue(stages.contains("raw_points_load,0\n"));
+
+        Path mixed = query(root, "mixed.csv", "0,1,0,1\n.25,.75,.25,.75\n");
+        run(root, "lazy_mixed", "fine_direct", "-finePath", f.toString(), "-queryFile", mixed.toString(),
+                "-cutoff", "Infinity", "-dataDir", root.toString(), "-numFile", "1", "-rawLoad", "lazy",
+                "-resourceFile", root.resolve("lazy_mixed-res.csv").toString());
+        run(root, "eager_mixed", "fine_direct", "-finePath", f.toString(), "-queryFile", mixed.toString(),
+                "-cutoff", "Infinity", "-dataDir", root.toString(), "-numFile", "1",
+                "-resourceFile", root.resolve("eager_mixed-res.csv").toString());
+        List<String> lazyRows = Files.readAllLines(root.resolve("lazy_mixed.csv"));
+        List<String> eagerRows = Files.readAllLines(root.resolve("eager_mixed.csv"));
+        for (int i = 1; i < 3; i++) {
+            String[] a = lazyRows.get(i).split(",", -1), b = eagerRows.get(i).split(",", -1);
+            assertEquals(b[3], a[3]); assertEquals(b[4], a[4]); // same answers and decisions
+        }
+        assertEquals(2, Double.parseDouble(lazyRows.get(2).split(",", -1)[3]), 0);
+        java.util.Map<String, String> lazy = metrics(root.resolve("lazy_mixed-res.csv"));
+        java.util.Map<String, String> eager = metrics(root.resolve("eager_mixed-res.csv"));
+        long size = Files.size(root.resolve("0.csv"));
+        for (java.util.Map<String, String> r : Arrays.asList(lazy, eager)) {
+            assertEquals("1", r.get("raw_files_loaded")); assertEquals(String.valueOf(size), r.get("raw_bytes_loaded"));
+            assertEquals("3", r.get("raw_points_loaded")); assertEquals("1", r.get("raw_scans"));
+            assertEquals("3", r.get("raw_points_scanned")); assertTrue(Long.parseLong(r.get("raw_load_ns")) > 0);
+        }
+        assertEquals("eager", eager.get("raw_load_mode"));
+    }
+
     @Test
     public void binaryGateIsReadAndGzipSourcesUseTheSameExactPointScanner() throws Exception {
         Path root = Files.createTempDirectory("region-budget-gzip-");

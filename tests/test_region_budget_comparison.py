@@ -226,3 +226,83 @@ class LabelAndPayloadIsolationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LazyRawLoadThroughTheHarnessTests(unittest.TestCase):
+    """Real Java engine, called exactly as the timed batches call it."""
+
+    @classmethod
+    def setUpClass(cls):
+        import os, shutil
+        math3 = os.environ.get("COMMONS_MATH3_JAR", "")
+        if not math3 or not Path(math3).is_file() or not shutil.which("javac"):
+            raise unittest.SkipTest("Set COMMONS_MATH3_JAR and install a JDK to run the Java-backed harness test")
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        cls.c = comparison._config(dict(repo_root=str(Path(__file__).resolve().parents[1]), output_root=str(root/"out"),
+                                        datasets=[dict(dataset="d")], math3_path=math3))
+        cls.classpath, _ = comparison._build_java(cls.c, root)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def _run(self, root, name, queries, raw_load):
+        from ml import region_budget_histogram as fine
+        import struct
+        fine_path, gate, data = root/"fine.counts", root/"gate.bin", root/"raw"
+        if not fine_path.exists():
+            fine.write_count_histogram(fine_path, np.array([[1, 2], [3, 4]], dtype=np.uint64), (0, 2, 0, 2))
+            gate.write_bytes(struct.pack("<ddd", float("inf"), .25, .05))
+            data.mkdir()
+            (data/"0.csv").write_text(".3\t.3\n.4\t.4\n1.5\t1.5\n")
+        query = root/(name+".csv")
+        query.write_text(queries)
+        c = dict(self.c, raw_load=raw_load)
+        return comparison._java(c, self.classpath, root/name, "fine_direct", query, paths={"finePath": fine_path},
+                                gate=gate, data_dir=data, n_files=1)
+
+    def test_lazy_reads_no_raw_bytes_when_nothing_falls_back_and_matches_eager_otherwise(self):
+        root = Path(tempfile.mkdtemp(dir=self.tmp.name))
+        frame, record = self._run(root, "lazy_none", "0,1,0,1\n", "lazy")
+        self.assertTrue(frame.fromSynopsis.all())
+        self.assertEqual(record["jvm_raw_load_mode"], "lazy")
+        self.assertEqual(record["jvm_raw_bytes_loaded"], 0)
+        self.assertEqual(record["jvm_raw_scans"], 0)
+        self.assertGreater(record["cpu_s"], 0)
+        stages = pd.read_csv(record["setup"])
+        self.assertEqual(int(stages.loc[stages.stage.eq("raw_points_load"), "elapsed_ns"].iloc[0]), 0)
+
+        mixed = "0,1,0,1\n.25,.75,.25,.75\n"
+        lazy, lazy_record = self._run(root, "lazy_mixed", mixed, "lazy")
+        eager, eager_record = self._run(root, "eager_mixed", mixed, "eager")
+        pd.testing.assert_series_equal(lazy.answer, eager.answer)
+        pd.testing.assert_series_equal(lazy.fromSynopsis, eager.fromSynopsis)
+        self.assertEqual(lazy.answer.iloc[1], 2)
+        for r in (lazy_record, eager_record):
+            self.assertEqual(r["jvm_raw_bytes_loaded"], (root/"raw"/"0.csv").stat().st_size)
+            self.assertEqual(r["jvm_raw_scans"], 1)
+        self.assertGreater(lazy_record["jvm_raw_load_ns"], 0)
+        self.assertGreater(lazy.rawNs.iloc[1], 0)
+        self.assertNotIn("-rawLoad", json.loads((root/"eager_mixed"/"command.json").read_text()))
+        self.assertIn("-rawLoad", json.loads((root/"lazy_mixed"/"command.json").read_text()))
+
+    def test_invalid_raw_load_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "raw_load"):
+            comparison._config(dict(datasets=[dict(dataset="d")], raw_load="sometimes"))
+        self.assertEqual(comparison._config(dict(datasets=[dict(dataset="d")]))["raw_load"], "eager")
+
+
+class ResourceSummaryTests(unittest.TestCase):
+    def test_medians_count_loaded_runs_and_ignore_unavailable_values(self):
+        group = pd.DataFrame(dict(jvm_raw_load_mode=["lazy"] * 3, jvm_raw_files_loaded=[0, 4, 0],
+                                  jvm_raw_bytes_loaded=[0, 4 * 2**20, 0], jvm_proc_rchar=[2**20, 5 * 2**20, 3 * 2**20],
+                                  jvm_proc_read_bytes=[-1, -1, -1], jvm_peak_rss_bytes=[2**30] * 3,
+                                  jvm_process_cpu_ns=[1e9, 3e9, 2e9], jvm_query_loop_cpu_ns=[5e8] * 3))
+        r = comparison._resource_summary(group)
+        self.assertEqual((r["raw_loaded_runs"], r["runs"], r["raw_load_mode"]), (1, 3, "lazy"))
+        self.assertEqual(r["raw_bytes_loaded_median_mib"], 0)
+        self.assertEqual(r["logical_read_median_mib"], 3)
+        self.assertTrue(np.isnan(r["device_read_median_mib"]))
+        self.assertEqual(r["jvm_cpu_median_s"], 2)
+        self.assertEqual(comparison._resource_summary(pd.DataFrame(dict(cpu_s=[1.0]))), {})

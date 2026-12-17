@@ -52,6 +52,9 @@ import predictor.SynopsisContext;
  * -gatePath FILE         optional 24-byte LE cutoff/epsilon/delta artifact
  * -dataDir DIR -numFile N                numbered raw .csv or .csv.gz files
  * -featureOut FILE       v1_features output; no model or raw points needed
+ * -rawLoad eager|lazy    eager (default) reads the raw points before the first query; lazy reads them
+ *                        just before the first fallback scan, and never if no query falls back
+ * -resourceFile FILE     optional metric,value CSV: CPU, /proc/self/io, peak memory, raw load and scans
  *
  * Score-only passes expose candidate answers and scores, without loading or
  * scanning raw data. The fifth query column is output-only ground truth; no
@@ -80,6 +83,8 @@ public final class RegionBudgetQueryExp {
         if (!Double.isFinite(eps) || eps <= 0 || !Double.isFinite(delta) || delta < 0 || delta >= 1)
             throw new IllegalArgumentException("Invalid -eps/-delta");
 
+        String rawLoad = ResourceReport.rawLoadMode(options.get("-rawLoad"));
+        ResourceReport report = options.containsKey("-resourceFile") ? new ResourceReport() : null;
         List<String> stages = new ArrayList<String>();
         long start;
         if (options.containsKey("-gatePath")) {
@@ -147,13 +152,17 @@ public final class RegionBudgetQueryExp {
         }
 
         RawRangeCounter raw = null;
+        RawPoints rawPoints = null;
         if (!scoreOnly) {
-            start = System.nanoTime();
             String dataDir = required(options, "-dataDir");
             int numFiles = Integer.parseInt(options.getOrDefault("-numFile", "4"));
             if (numFiles < 1) throw new IllegalArgumentException("-numFile must be positive");
-            raw = loadRaw(dataDir, numFiles);
-            stages.add(stage("raw_points_load", start));
+            rawPoints = new RawPoints(dataDir, numFiles);
+            if (rawLoad.equals("eager")) {
+                rawPoints.load();
+                stages.add("raw_points_load," + rawPoints.loadNs);
+            }
+            raw = rawPoints;
         }
 
         start = System.nanoTime();
@@ -171,6 +180,7 @@ public final class RegionBudgetQueryExp {
             featureOut.write("\n");
         }
         int accepted = 0, fallbacks = 0;
+        if (report != null) report.endSetup();
         start = System.nanoTime();
         try (FileWriter out = new FileWriter(outFile); FileWriter f = featureOut) {
             out.write("qId,mergeRate,candidate,answer,fromSynopsis,estRelError,errorScore,cutoff,gateNs,synNs,rawNs,exact,relErr,countLower,countUpper\n");
@@ -207,6 +217,8 @@ public final class RegionBudgetQueryExp {
                 double answer = candidate;
                 if (fromSynopsis) accepted++;
                 else if (!scoreOnly) {
+                    // A lazy load happens here, outside the per-query scan timer; it is reported as its own stage.
+                    rawPoints.load();
                     t = System.nanoTime();
                     answer = raw.count(q[0], q[1], q[2], q[3]);
                     rawNs = System.nanoTime() - t;
@@ -225,7 +237,26 @@ public final class RegionBudgetQueryExp {
             }
         }
         stages.add(stage("answer_and_csv_output_loop", start));
+        if (rawPoints != null && rawLoad.equals("lazy")) {
+            // Deferred load time (0 if no query fell back); it lies inside the answer loop's wall time.
+            stages.add("raw_points_load," + rawPoints.loadNs);
+        }
         writeStages(options.get("-setupOut"), stages);
+        if (report != null) {
+            report.put("mode", method);
+            report.put("queries", queries.size());
+            report.put("synopsis_answers", accepted);
+            report.put("raw_load_mode", scoreOnly ? "none" : rawLoad);
+            boolean loaded = rawPoints != null && rawPoints.points != null;
+            report.put("raw_files_configured", rawPoints == null ? 0 : rawPoints.count);
+            report.put("raw_files_loaded", loaded ? rawPoints.count : 0);
+            report.put("raw_bytes_loaded", loaded ? rawPoints.bytes : 0);
+            report.put("raw_points_loaded", loaded ? rawPoints.points.size() : 0);
+            report.put("raw_load_ns", loaded ? rawPoints.loadNs : 0);
+            report.put("raw_scans", fallbacks);
+            report.put("raw_points_scanned", loaded ? (long) fallbacks * rawPoints.points.size() : 0);
+            report.write(options.get("-resourceFile"));
+        }
         System.out.println(String.format(Locale.ROOT,
                 "%s: %d queries, %d accepted, %d actual raw scans, scoreOnly=%s; wrote %s",
                 method, queries.size(), accepted, fallbacks, scoreOnly, outFile));
@@ -243,7 +274,8 @@ public final class RegionBudgetQueryExp {
     private static Map<String, String> parse(String[] args) {
         List<String> keys = Arrays.asList("-method", "-queryFile", "-outFile", "-setupOut", "-answerHist",
                 "-sourceDir", "-modelPath", "-propsPath", "-shapeDir", "-shapePacket", "-finePath",
-                "-mergeRate", "-cutoff", "-gatePath", "-scoreOnly", "-dataDir", "-numFile", "-featureOut", "-eps", "-delta");
+                "-mergeRate", "-cutoff", "-gatePath", "-scoreOnly", "-dataDir", "-numFile", "-featureOut", "-eps", "-delta",
+                "-rawLoad", "-resourceFile");
         Map<String, String> options = new LinkedHashMap<String, String>();
         for (int i = 0; i < args.length; i++) {
             String key = args[i];
@@ -258,6 +290,43 @@ public final class RegionBudgetQueryExp {
         String value = options.get(key);
         if (value == null || value.isEmpty()) throw new IllegalArgumentException("Needs " + key);
         return value;
+    }
+
+    /** The raw points, read by {@link #loadRaw} either before the first query (eager) or at the first fallback (lazy). */
+    private static final class RawPoints implements RawRangeCounter {
+        final String dir;
+        final int count;
+        PointScanCounter points;
+        long loadNs, bytes;
+
+        RawPoints(String dir, int count) {
+            this.dir = dir;
+            this.count = count;
+        }
+
+        void load() throws IOException {
+            if (points != null) return;
+            long t = System.nanoTime();
+            points = loadRaw(dir, count);
+            loadNs = System.nanoTime() - t;
+            long total = 0;
+            for (int id = 0; id < count; id++) total += Files.size(rawPath(dir, id));
+            bytes = total;
+        }
+
+        @Override
+        public double count(double minLon, double maxLon, double minLat, double maxLat) {
+            if (points == null) throw new IllegalStateException("raw points scanned before they were loaded");
+            return points.count(minLon, maxLon, minLat, maxLat);
+        }
+    }
+
+    private static Path rawPath(String dir, int id) throws IOException {
+        Path path = Paths.get(dir, id + ".csv");
+        if (Files.isRegularFile(path)) return path;
+        path = Paths.get(dir, id + ".csv.gz");
+        if (Files.isRegularFile(path)) return path;
+        throw new IOException("Missing raw source " + id + " in " + dir);
     }
 
     /** Original point-scan implementation, with format-compatible streaming

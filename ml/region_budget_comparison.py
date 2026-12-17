@@ -49,7 +49,10 @@ DEFAULTS = dict(
     repeats=3, chunk_size=250000, include_fine_reference=True,
     java="java", javac="javac", classpath="", jar_path="", math3_path="",
     methods=None, prior_results_zip="", dataset_budget_bytes=None,
+    # eager = published behaviour (raw points read before the first query); lazy = read at the first fallback.
+    raw_load="eager", resource_metrics=True,
 )
+_TEXT_RESOURCES = ("mode", "raw_load_mode")
 
 
 def _sha(path):
@@ -262,6 +265,12 @@ def _config(config):
         raise ValueError("Invalid error/calibration targets")
     if not 0 < c["merge_rate"] <= 1:
         raise ValueError("merge_rate must lie in (0,1]")
+    c["raw_load"] = str(c["raw_load"] or "eager").strip().lower()
+    if c["raw_load"] not in ("eager", "lazy"):
+        raise ValueError("raw_load must be eager or lazy")
+    if isinstance(c["resource_metrics"], str):
+        c["resource_metrics"] = c["resource_metrics"].strip().lower() in ("1", "true", "yes")
+    c["resource_metrics"] = bool(c["resource_metrics"])
     if c["prior_results_zip"]:
         c["prior_results_zip"] = str(Path(c["prior_results_zip"]).expanduser().resolve())
         selected = tuple(c["methods"] if c["methods"] is not None else MATCHED_METHODS)
@@ -330,8 +339,13 @@ def _java(c, classpath, folder, method, query_file, *, seed=None, repeat=None,
     if gate is not None: arguments += ["-gatePath", str(gate)]
     else: arguments += ["-cutoff", str(float(cutoff))]
     if feature_out is not None: arguments += ["-featureOut", str(feature_out)]
+    resources = folder/"resources.csv" if c.get("resource_metrics") else None
     if not score_only:
         arguments += ["-dataDir", str(data_dir), "-numFile", str(n_files)]
+        if c.get("raw_load", "eager") != "eager":
+            arguments += ["-rawLoad", c["raw_load"]]
+    if resources is not None:
+        arguments += ["-resourceFile", str(resources)]
     command = [c["java"], "-cp", classpath, "sigspatial25.RegionBudgetQueryExp", *arguments]
     _json(folder/"command.json", command)
     usage = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -351,8 +365,29 @@ def _java(c, classpath, folder, method, query_file, *, seed=None, repeat=None,
         synopsis_compute_s=float(frame.synNs.sum()/1e9),
         # OS-measured CPU (user+system, all threads) of this JVM; batches run one at a time.
         cpu_s=(used.ru_utime-usage.ru_utime)+(used.ru_stime-usage.ru_stime))
+    if resources is not None:
+        for metric, value in pd.read_csv(resources, dtype=str).itertuples(index=False):
+            record["jvm_"+metric] = value if metric in _TEXT_RESOURCES else int(value)
     _json(folder/"timing.json", record)
     return frame, record
+
+
+def _resource_summary(group):
+    """Medians over repeats of the Java -resourceFile metrics; empty when resource_metrics is off."""
+    if "jvm_raw_load_mode" not in group:
+        return {}
+    def med(col, scale=1.):
+        v = group[col].astype(float)
+        v = v[v >= 0]  # -1 = not exposed by this platform
+        return float(v.median()/scale) if len(v) else np.nan
+    return dict(raw_load_mode=str(group.jvm_raw_load_mode.iloc[0]),
+                raw_loaded_runs=int((group.jvm_raw_files_loaded > 0).sum()), runs=int(len(group)),
+                raw_bytes_loaded_median_mib=med("jvm_raw_bytes_loaded", 2**20),
+                logical_read_median_mib=med("jvm_proc_rchar", 2**20),
+                device_read_median_mib=med("jvm_proc_read_bytes", 2**20),
+                peak_rss_median_mib=med("jvm_peak_rss_bytes", 2**20),
+                jvm_cpu_median_s=med("jvm_process_cpu_ns", 1e9),
+                query_loop_cpu_median_s=med("jvm_query_loop_cpu_ns", 1e9))
 
 
 def _read_geometry(path):
@@ -724,7 +759,7 @@ def _evaluate_dataset(c,info,classpath,methods):
             cpu_median_s=float(group.cpu_s.median()),vcpu_hours_used=float(group.cpu_s.median())/3600,
             exact_cpu_median_s=float(timing.loc[timing.method.eq("exact"),"cpu_s"].median()),
             raw_fallback_queries=int((~accepted).sum()),raw_points_scanned=int((~accepted).sum())*int(info["raw_rows"]),
-            raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],
+            raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],**_resource_summary(group),
             answer_source="fine histogram F" if method=="fine_direct" else "raw exact" if method=="exact" else "original H")
         if method!="exact":
             cost=costs[costs.method.eq(method)&costs.seed.eq(seed)].iloc[0]
@@ -758,9 +793,13 @@ def _report(root,summary,*,matched=False):
                 mean_method_batch_median_s=part.batch_median_s.mean(),mean_seconds_saved=part.seconds_saved_vs_exact.mean(),
                 mean_raw_load_median_s=part.raw_load_median_s.mean(),mean_payload_load_median_s=part.payload_load_median_s.mean(),
                 mean_raw_scan_batch_s=part.raw_scan_batch_mean_s.mean(),
-                min_actual_bytes=part.used_bytes.min(),max_actual_bytes=part.used_bytes.max()))
+                min_actual_bytes=part.used_bytes.min(),max_actual_bytes=part.used_bytes.max(),
+                **{"mean_"+k:part[k].mean() for k in ("cpu_median_s","raw_bytes_loaded_median_mib","logical_read_median_mib",
+                   "peak_rss_median_mib","query_loop_cpu_median_s") if k in part},
+                **({"raw_load_mode":part.raw_load_mode.iloc[0],"raw_loaded_runs":int(part.raw_loaded_runs.sum()),
+                    "runs":int(part.runs.sum())} if "raw_load_mode" in part else {})))
     pd.DataFrame(contrast).to_csv(root/"dataset_contrast.csv",index=False)
-    tables=summary[["dataset","seed","method","coverage","accepted_count","accepted_bad_count","violation","fallback_count","batch_median_s","exact_batch_median_s","seconds_saved_vs_exact","used_bytes"]].copy()
+    tables=summary[["dataset","seed","method","coverage","accepted_count","accepted_bad_count","violation","fallback_count","batch_median_s","exact_batch_median_s","seconds_saved_vs_exact","used_bytes",*[k for k in ("cpu_median_s","raw_load_mode","raw_loaded_runs","raw_bytes_loaded_median_mib","logical_read_median_mib") if k in summary]]].copy()
     design = (
         "Calibration uses only western query labels. Each dataset's three methods share its prior Source Shape byte ceiling. Eastern queries exclude the previous test IDs. Both datasets' gates freeze before Java scans the east for truth.\n\n"
         if matched else
@@ -770,7 +809,7 @@ def _report(root,summary,*,matched=False):
         "# Held-out-region storage comparison\n\n" + design +
         "Crossing rectangles are excluded. Actual usage and unused bytes are reported. Fine direct returns F and uses a count-derived uncertainty score. Fine reference retains H and uses F only to score H.\n\n"
         "The primary cohort contains all frozen test IDs; truth>=10 is a post-freeze evaluation slice only. Zero accepted answers have undefined risk. Source-calibrated5% risk may not transfer east: do not retune on these test labels.\n\n"
-        "Batch time is the median of Java startup, all method-required payload loads, raw-data loading, actual fallback scans and CSV-to-Parquet conversion. Raw points are loaded once per JVM; OS cache is uncontrolled. Offline model training, summary construction and calibration are reported separately. Repeated seeds share the eastern query geometry and are not independent datasets.\n\n"
+        "Batch time is the median of Java startup, all method-required payload loads, raw-data loading, actual fallback scans and CSV-to-Parquet conversion. Raw points are loaded once per JVM (with raw_load=lazy, only at the first fallback and never when nothing falls back); OS cache is uncontrolled. cpu_median_s is OS-measured JVM CPU; raw_bytes_loaded and logical_read (rchar) come from the Java resource file. Offline model training, summary construction and calibration are reported separately. Repeated seeds share the eastern query geometry and are not independent datasets.\n\n"
         +tables.to_csv(index=False)+"\n\n"
         "Use dataset_contrast.csv with phase_timing.csv, raw point counts and fallback counts to inspect differences between AUTHORS and Europe. These observations do not isolate a causal effect of data volume or density. Do not combine these strict source-calibrated results with the old target-calibrated region test or prior09b timing cells.\n")
     css="body{font:15px system-ui;color:#17243f;margin:24px;background:#f7f7f4}table{border-collapse:collapse;background:white}td,th{border:1px solid #cdd5df;padding:7px;white-space:nowrap}th{background:#e5ebf4}.scroll{overflow:auto}p{max-width:1000px;line-height:1.6}"
