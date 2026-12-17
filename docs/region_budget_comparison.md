@@ -4,6 +4,7 @@ Entry points:
 
 - Databricks common-ceiling experiment: `ml/notebooks/23_region_budget_comparison.py`.
 - Databricks Source Shape budget experiment: `ml/notebooks/24_ss_matched_region_budget.py`.
+- [Notebook 25 and the measured Source Shape Direct comparison](source_shape_direct/README.md).
 - CLI: `python -m ml.region_budget_comparison --config CONFIG.json`.
 
 Notebook 23 uses notebook 22's source-shape representation, the team's full-v1 learner,

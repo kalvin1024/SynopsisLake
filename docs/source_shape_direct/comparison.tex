@@ -1,0 +1,35 @@
+% Requires \usepackage{booktabs,graphicx}.
+\begin{table*}[t]
+\centering
+\small
+\setlength{\tabcolsep}{3pt}
+\caption{Matched-storage range-count comparison (\emph{2,000 eastern queries per dataset, 25\% tolerance}). Storage is measured in serialized synopsis bytes. Values for calibrated methods are averaged across seeds where defined. Risk is measured over accepted approximate answers. Median relative error uses raw candidate estimates before exact fallback. N/A denotes an undefined or unmeasured value.}
+\label{tab:source-shape-direct}
+\resizebox{\linewidth}{!}{%
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+Dataset & Method & Bytes & Accepted & Violations &
+\shortstack[r]{Coverage\\(\%)} & \shortstack[r]{Risk\\(\%)} &
+\shortstack[r]{Median rel.\\error (\%)} & \shortstack[r]{Batch\\time (s)} &
+\shortstack[r]{Time\\saved (s)} \\
+\midrule
+Authors' Range & Always Exact & 0 & 0 & 0 & 0.00 & N/A & N/A & 46.27 & 0.00 \\
+ & ARM Direct & 55,144 & 2,000 & 1,027 & 100.00 & 51.35 & 26.10 & 7.03 & 39.24 \\
+ & Source Shape Gate & 403,472 & 911.33 & 35.67 & 45.57 & 3.90 & 26.10 & 29.24 & 17.03 \\
+ & Source Shape Direct & 348,304 & 2,000 & 18 & 100.00 & 0.90 & 2.72 & 7.55 & 38.71 \\
+ & Source Shape Direct + Gate & 403,472 & 1,998.67 & 18 & 99.93 & 0.90 & 2.72 & 7.80 & 38.47 \\
+ & Fine Grid Direct & 402,020 & 2,000 & 86 & 100.00 & 4.30 & 4.04 & 6.94 & 39.33 \\
+ & Fine Grid Direct + Gate & 402,044 & 1,893.33 & 59.33 & 94.67 & 3.13 & 4.04 & 9.15 & 37.11 \\
+ & Fine Grid Reference & 403,332 & 165 & 5.33 & 8.25 & 2.20 & 26.10 & 43.29 & 2.97 \\
+\addlinespace
+Europe & Always Exact & 0 & 0 & 0 & 0.00 & N/A & N/A & 125.83 & 0.00 \\
+ & ARM Direct & 438,080 & 2,000 & 683 & 100.00 & 34.15 & 16.80 & 22.75 & 103.08 \\
+ & Source Shape Gate & 2,609,480 & 1,445.67 & 129.67 & 72.28 & 8.97 & 16.80 & 50.60 & 75.23 \\
+ & Source Shape Direct & 2,171,376 & 2,000 & 0 & 100.00 & 0.00 & 0.36 & 23.93 & 101.90 \\
+ & Source Shape Direct + Gate & 2,609,480 & 1,997.67 & 0 & 99.88 & 0.00 & 0.36 & 24.21 & 101.61 \\
+ & Fine Grid Direct & 2,605,060 & 2,000 & 9 & 100.00 & 0.45 & 0.72 & 22.42 & 103.40 \\
+ & Fine Grid Direct + Gate & 2,605,084 & 2,000 & 9 & 100.00 & 0.45 & 0.72 & 22.33 & 103.49 \\
+ & Fine Grid Reference & 2,604,952 & 1,431.67 & 121.67 & 71.58 & 8.50 & 16.80 & 49.65 & 76.18 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
