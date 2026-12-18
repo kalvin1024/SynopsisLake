@@ -1,6 +1,7 @@
 package sigspatial25;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.ByteArrayOutputStream;
@@ -16,6 +17,8 @@ import java.util.List;
 import java.util.zip.GZIPOutputStream;
 
 import org.junit.Test;
+
+import predictor.SourceShapePredictor;
 
 public class RegionBudgetQueryExpTest {
     private static Path fine(Path folder) throws Exception {
@@ -164,6 +167,91 @@ public class RegionBudgetQueryExpTest {
         assertEquals(2.5, value(row, 2), 0);
         assertEquals(2.5, value(row, 3), 0);
         assertTrue(Double.isFinite(value(row, 6)));
+    }
+
+    @Test
+    public void sourceShapeDirectReturnsExistingReferenceWithoutHOrExactScan() throws Exception {
+        Path root = Files.createTempDirectory("region-budget-ss-direct-");
+        Path q = query(root, "queries.csv", "0,.5,0,1,999\n");
+        Path shape = Paths.get(RegionBudgetQueryExpTest.class.getResource("/source_shape").toURI());
+        Path packet = shape.resolve("children.bin");
+        double reference = SourceShapePredictor.load(shape.toString(), packet.toString()).referenceCount(0, .5, 0, 1);
+        assertEquals(5, reference, 1e-9); // Independent Python fixture in source_shape/golden.csv.
+
+        String[] scoreOnly = run(root, "score_only", "source_shape_direct", "-queryFile", q.toString(),
+                "-shapeDir", shape.toString(), "-shapePacket", packet.toString(), "-scoreOnly", "true");
+        assertEquals(reference, value(scoreOnly, 2), 0);
+        raw(root, ".3 .3\n1.5 1.5\n");
+        String[] direct = run(root, "direct", "source_shape_direct", "-queryFile", q.toString(),
+                "-shapeDir", shape.toString(), "-shapePacket", packet.toString(),
+                "-dataDir", root.toString(), "-numFile", "1", "-cutoff", "-inf");
+        assertEquals(reference, value(direct, 2), 0);
+        assertEquals(reference, value(direct, 3), 0);
+        assertEquals("true", direct[4]);
+        assertTrue(Double.isNaN(value(direct, 6)));
+        assertEquals(0, value(direct, 8), 0);
+        assertEquals(0, value(direct, 10), 0);
+        String stages = new String(Files.readAllBytes(root.resolve("direct-setup.csv")), StandardCharsets.UTF_8);
+        assertTrue(stages.contains("raw_points_load,"));
+        assertTrue(stages.contains("source_shape_load,"));
+        assertFalse(stages.contains("answer_histogram_load,"));
+        assertFalse(stages.contains("gate_artifact_load,"));
+    }
+
+    @Test
+    public void sourceShapeDisagreementScoresBothAnswersButEachGateReturnsItsOwnCandidate() throws Exception {
+        Path root = Files.createTempDirectory("region-budget-ss-direct-gate-");
+        Path h = original(root), q = query(root, "queries.csv", "0,.5,0,1,999\n");
+        Path shape = Paths.get(RegionBudgetQueryExpTest.class.getResource("/source_shape").toURI());
+        Path packet = shape.resolve("children.bin");
+        raw(root, ".3 .3\n.4 .4\n1.5 1.5\n");
+        Path gate = root.resolve("direct-gate.bin");
+        ByteBuffer values = ByteBuffer.allocate(24).order(ByteOrder.LITTLE_ENDIAN);
+        Files.write(gate, values.putDouble(.75).putDouble(.25).putDouble(.05).array());
+        String[] direct = run(root, "direct", "source_shape_direct_gate", "-answerHist", h.toString(),
+                "-queryFile", q.toString(), "-shapeDir", shape.toString(), "-shapePacket", packet.toString(),
+                "-gatePath", gate.toString(), "-dataDir", root.toString(), "-numFile", "1");
+        assertEquals(5, value(direct, 2), 0);
+        assertEquals(5, value(direct, 3), 0);
+        assertEquals(.75, value(direct, 6), 0);
+        assertEquals("true", direct[4]);
+        assertEquals(0, value(direct, 10), 0);
+
+        Path changedLabel = query(root, "changed-label.csv", "0,.5,0,1,1\n");
+        String[] original = run(root, "original", "source_shape", "-answerHist", h.toString(),
+                "-queryFile", q.toString(), "-shapeDir", shape.toString(), "-shapePacket", packet.toString(),
+                "-cutoff", ".75", "-scoreOnly", "true");
+        assertEquals(1.25, value(original, 3), 0);
+        assertEquals(value(direct, 6), value(original, 6), 0);
+        assertEquals("true", original[4]);
+
+        String[] rejected = run(root, "rejected", "source_shape_direct_gate", "-answerHist", h.toString(),
+                "-queryFile", changedLabel.toString(), "-shapeDir", shape.toString(), "-shapePacket", packet.toString(),
+                "-cutoff", ".74", "-dataDir", root.toString(), "-numFile", "1");
+        assertEquals(value(direct, 2), value(rejected, 2), 0);
+        assertEquals(value(direct, 6), value(rejected, 6), 0);
+        assertEquals(2, value(rejected, 3), 0); // Actual raw scan, not the supplied output label.
+        assertEquals("false", rejected[4]);
+        assertTrue(value(rejected, 10) > 0);
+    }
+
+    @Test
+    public void armAndFineUngatedReturnCandidatesEvenForHighlyUncertainQueries() throws Exception {
+        Path root = Files.createTempDirectory("region-budget-ungated-");
+        Path f = fine(root), h = original(root), q = query(root, "queries.csv", ".25,.75,.25,.75\n");
+        String[] arm = run(root, "arm-direct", "arm_direct", "-answerHist", h.toString(),
+                "-queryFile", q.toString(), "-scoreOnly", "true", "-cutoff", "-inf");
+        String[] fine = run(root, "fine-direct", "fine_direct_no_gate", "-finePath", f.toString(),
+                "-queryFile", q.toString(), "-scoreOnly", "true", "-cutoff", "-inf");
+        assertEquals(.625, value(arm, 3), 0);
+        assertEquals(.25, value(fine, 3), 0);
+        for (String[] row : Arrays.asList(arm, fine)) {
+            assertEquals(value(row, 2), value(row, 3), 0);
+            assertEquals("true", row[4]);
+            assertTrue(Double.isNaN(value(row, 6)));
+            assertEquals(0, value(row, 8), 0);
+            assertEquals(0, value(row, 10), 0);
+        }
     }
 
     @Test

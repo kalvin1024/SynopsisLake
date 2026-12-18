@@ -1,0 +1,138 @@
+{
+  "authors_range": {
+    "notebook24_sha256": "b72ef3cea44ef5676d8fb7fa844e9ab0f89236e6fd0b3124a28fb8859caa8030",
+    "notebook25_wrapper_sha256": "9533e67198e0cc29c5b87395211ee8b4e85c1fd0d90be1a05c038b5dab6168e0",
+    "notebook25_measured_sha256": "59524f31bfa38e7fd0d74e30f8fb77ddfdeeb95ca81409f4f516a69ecffdd1ed",
+    "run": "region-budget-20261217T140445-a02484c0",
+    "notebook23_recorded_sha256": "2fecc914cd2b67afe827160983187bbbfcb681b8fa0d7a52850bd74463b93185",
+    "cap": 403472,
+    "notebook24_check": "during run and retrospective",
+    "raw_rows": 10520954,
+    "frozen_inputs_sha256": {
+      "preparation.json": "ed8446996366aec534befd79f944e3ff1c3320deb2662e79d28b6bd08a0111f9",
+      "region_memberships.csv": "e33d2d74f88fb01ae08f5ee51de4d32be147292df7e9cb2fc23880009696bb64",
+      "region_splits.csv": "db2ed22d56394a292ba425cf9dcc917684b2dcb5548e72a80ffa7e02f1895893",
+      "test_labels_after_freeze.csv": "9528d6ae515c5a64a6064815d0e8646ac8a6c6d3bcde397b20e16121d8815b01",
+      "test_queries_geometry_only.csv": "a0714f6f4e1af086ea49b23be22a0350f3103a764c54fad072cc2c5e7acbf6c7",
+      "test_queries_geometry_only.csv.ids.csv": "7920caed800b2941e49cdc2a4030329ab4413cb9eaf47bada90cd63500678906",
+      "previous_east_query_ids.csv": "3901544cc3b5e05884bca2cc2a015ae783ad6683b28ae0c80b541a009bb3728d",
+      "calibration_seed_0.csv": "444689cfdd8665128759817f3d0111fe92d1a4391e1fd777cd467bbfb1efa9de",
+      "calibration_seed_0.csv.ids.csv": "ae49265fe89ab7299d9c2f73b520ee37ac473954562e45b25191efefbaf7ce6a",
+      "calibration_seed_1.csv": "6f98efdcd86ab5b773edbd08e3ab45b2b8106b0f96c17c0873c6efa8baa37cae",
+      "calibration_seed_1.csv.ids.csv": "63950bc6c880157b0d4e4134cf8391c193799d78408795418fbd86e0bdf9de79",
+      "calibration_seed_2.csv": "a078d615f07b21128b85010aee3f11446cc0f8616d3b858ac5e738f3e0fe268a",
+      "calibration_seed_2.csv.ids.csv": "4d247a2c5670e27d3430501f3a45ce8dda98ce5c5c2fc7ad27c43d41002cb180"
+    },
+    "fine_reference_grid_sha256": "f19b4b19d3577b018737f52d3738d0ad672e39da7e3e5976f00064c542758c8d",
+    "fine_direct_grid_sha256": "6e0e0600de328e5d242653dc36d71359944d0aa5b4c9b9b8ccb485e612828e40",
+    "region_cut": -95.79076686644137,
+    "east_ids": 2000,
+    "prior_overlap": 0,
+    "west_per_seed": 4910,
+    "west_east_overlap": 0,
+    "west_common_cases": 44190,
+    "west_acceptance_differences": 0,
+    "east_common_cases_excluding_exact": 18000,
+    "east_acceptance_differences": 0,
+    "east_violation_differences": 0,
+    "largest_absolute_answer_difference": 1.4551915228366852e-11,
+    "changed_gate_hashes": 4,
+    "max_cutoff_difference": 9.71445146547012e-17,
+    "byte_identical_replayed_csvs": [
+      "aggregate",
+      "per_seed",
+      "per_query",
+      "calibration"
+    ],
+    "r_gate_violations_prevented": [
+      0,
+      0,
+      0
+    ],
+    "r_gate_fallbacks": [
+      4,
+      0,
+      0
+    ],
+    "r_vs_f": {
+      "lower_absolute_error": 1339,
+      "higher_absolute_error": 659,
+      "equal_absolute_error": 2,
+      "only_r_violates": 4,
+      "only_f_violates": 72,
+      "both_violate": 14,
+      "storage_bytes_pct_change": -13.36152430227352,
+      "raw_median_relative_error_pct_change": -32.752774533065846,
+      "raw_mean_relative_error_pct_change": -40.38125091513576,
+      "batch_time_s_pct_change": 8.846319909694778
+    }
+  },
+  "europe_range": {
+    "notebook24_sha256": "8b988ae7582faa7cc2cc0bae1e4872d86a8114435766220a6e20f0a8e0aede34",
+    "notebook25_wrapper_sha256": "f6f49cf284705daf3c23c3bf0a4817d1b92deae7c84701d39115d702750b1cc7",
+    "notebook25_measured_sha256": "3f9668bc9e19a433e92c335f1bae4fc1f184c5e249ceec9cd078e9e4537be9cd",
+    "run": "region-budget-20261217T115843-17699c94",
+    "notebook23_recorded_sha256": "2fecc914cd2b67afe827160983187bbbfcb681b8fa0d7a52850bd74463b93185",
+    "cap": 2609480,
+    "notebook24_check": "retrospective",
+    "raw_rows": 38659562,
+    "frozen_inputs_sha256": {
+      "preparation.json": "5dbad0c390b8a0c4bd92b49f19ad40014cea7a44f5db42dc4e3d3159866a91c8",
+      "region_memberships.csv": "3f0804f691127410c568ab3fa9247d1ef030cb9f465d1265d36379a2250430a6",
+      "region_splits.csv": "8d3a5b0b3899ee32c2908744313948ed2d8887de6df6ffbfd14ba311206ca7a9",
+      "test_labels_after_freeze.csv": "47140a97ab8bd0dc8563d2ea9d642c54c020f8f04dede413078d76ec7e4d5c8f",
+      "test_queries_geometry_only.csv": "c4d585d88053da2604d1bcb9fbca833f8e848c1405e2526ca5360fe806fabb94",
+      "test_queries_geometry_only.csv.ids.csv": "e610323372088700bb4551e5c747717ea44209ec02836776d08ded0ca9bbf082",
+      "previous_east_query_ids.csv": "632ea2c6b9d5b5e38d26135e2ecadbbae432030d1627930abc6febc0cb6fb844",
+      "calibration_seed_0.csv": "3e6990212a53f0e4da615c0bbab56bbcfcae3b8e6cbdad37b19a90163622f82a",
+      "calibration_seed_0.csv.ids.csv": "a04fc3782d01f757d9d26c167e16afcbd10cf7e6ec9a1aad219031f9fbe47afe",
+      "calibration_seed_1.csv": "d240e7f7ec963259759f87b8b4014ee9da8bacf27044b0d40a1961127fe02e41",
+      "calibration_seed_1.csv.ids.csv": "4cff3a436d88f5aee745dc8a0c86e003c213bc35ebc5406f4c6bfd8d5213fe45",
+      "calibration_seed_2.csv": "3ac9115d6102bad4b93e5637755c097aed08ab04c0a2b68fad91d512fd5b32f0",
+      "calibration_seed_2.csv.ids.csv": "9d5271a9f34119f6a28b10bec19121b5fb9f2811dc08c1dceca92eb49083be38"
+    },
+    "fine_reference_grid_sha256": "8d8254e623b1025ebeda04363104d64e677053162d4ca07d4bd47e1119d69fe8",
+    "fine_direct_grid_sha256": "37b95153a30f11030482f7a83fe4b7e9f24916b68d19bcff23f1058554e43a50",
+    "region_cut": 17.34087855,
+    "east_ids": 2000,
+    "prior_overlap": 0,
+    "west_per_seed": 7307,
+    "west_east_overlap": 0,
+    "west_common_cases": 65763,
+    "west_acceptance_differences": 0,
+    "east_common_cases_excluding_exact": 18000,
+    "east_acceptance_differences": 0,
+    "east_violation_differences": 0,
+    "largest_absolute_answer_difference": 5.820766091346741e-11,
+    "changed_gate_hashes": 3,
+    "max_cutoff_difference": 8.881784197001252e-16,
+    "byte_identical_replayed_csvs": [
+      "aggregate",
+      "per_seed",
+      "per_query",
+      "calibration"
+    ],
+    "r_gate_violations_prevented": [
+      0,
+      0,
+      0
+    ],
+    "r_gate_fallbacks": [
+      2,
+      3,
+      2
+    ],
+    "r_vs_f": {
+      "lower_absolute_error": 1459,
+      "higher_absolute_error": 541,
+      "equal_absolute_error": 0,
+      "only_r_violates": 0,
+      "only_f_violates": 9,
+      "both_violate": 0,
+      "storage_bytes_pct_change": -16.64775475420912,
+      "raw_median_relative_error_pct_change": -49.808532678757445,
+      "raw_mean_relative_error_pct_change": -57.85386287224243,
+      "batch_time_s_pct_change": 6.710263443141629
+    }
+  }
+}

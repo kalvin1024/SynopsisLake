@@ -128,3 +128,82 @@ def load_prior(c, inputs):
                                  shape_packet_budget=shape["packet_budget_bytes"],
                                  raw_sha256=raw_hashes, archive_sha256=archive_sha)
     return checked
+
+
+def verify_matched_archive(c, inputs, prior_metadata):
+    """Check the regenerated notebook-24 cohort against an optional completed archive.
+
+    Read identity, split and payload metadata only, before any held-out labels are opened.
+    """
+    from . import region_budget_comparison as runner
+
+    path = Path(c["matched_results_zip"])
+    archive_sha = runner._sha(path)
+    with ZipFile(path) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        old_config = manifest["config"]
+        if (manifest.get("status") != "complete" or manifest.get("no_target_label_tuning") is not True
+                or set(manifest.get("selected_methods", ())) != set(runner.MATCHED_METHODS)
+                or not old_config.get("prior_results_zip")
+                or manifest.get("prior_archive_sha256") != next(iter(prior_metadata.values()))["archive_sha256"]):
+            raise ValueError("matched_results_zip must be the completed notebook-24 run of the selected prior archive")
+        for key in ("seeds", "epsilon", "delta", "merge_rate", "repeats", "n_test_queries",
+                    "n_calibration_queries", "calibration_fraction", "chunk_size"):
+            if c[key] != old_config[key]:
+                raise ValueError(f"Notebook-24 {key} differs from the proposed comparison")
+
+        for item in inputs:
+            name = item["dataset"]
+            if name not in manifest["measured_datasets"]:
+                raise ValueError(f"{name}: missing in the notebook-24 archive")
+            expected = prior_metadata[name]
+            prep = json.loads(archive.read(f"{name}/preparation.json"))
+            lock_bytes = archive.read(f"{name}/protocol.json")
+            lock = json.loads(lock_bytes)
+            result = json.loads(archive.read(f"{name}/result_manifest.json"))
+            if (result.get("status") != "complete" or result.get("exact_truth_parity") is not True
+                    or result["actual_east_query_count"] != c["n_test_queries"]
+                    or result["protocol_sha256"] != hashlib.sha256(lock_bytes).hexdigest()
+                    or lock.get("ss_payload_matches_prior") is not True
+                    or lock.get("prior_archive_sha256") != expected["archive_sha256"]
+                    or lock.get("original_H_sha256") != expected["h_sha256"]
+                    or prep["original_H_sha256"] != runner._sha(item["H_path"])
+                    or prep["query_file_sha256"] != runner._sha(item["queries_file"])
+                    or prep["source_histogram_sha256"] != {p.name: runner._sha(p) for p in item["sources"]}
+                    or prep["actual_merge_rate"] != expected["actual_rate"]
+                    or prep["region_cut"] != expected["region_cut"]
+                    or lock["total_budget_bytes"] != expected["budget"]):
+                raise ValueError(f"{name}: notebook-24 lineage, split or serialized budget differs")
+
+            shape = lock["shape_metadata"]
+            shape_artifacts = {p: sha for p, sha in shape["artifact_sha256"].items()
+                               if p == "shape.bin" or p.startswith("native/")}
+            if (shape_artifacts != expected["shape_artifact_sha256"]
+                    or {row["source_id"]: row["raw_sha256"] for row in shape["source_inputs"]} != expected["raw_sha256"]):
+                raise ValueError(f"{name}: notebook-24 Source Shape or raw data identity differs")
+            test_name = f"{name}/test_queries_geometry_only.csv"
+            if (not np.array_equal(expected["test_ids"], _id_file(archive, test_name + ".ids.csv"))
+                    or not np.array_equal(expected["previous_ids"], np.array([
+                        int(row["source_qId"]) for row in _read_csv(archive, f"{name}/previous_east_query_ids.csv")
+                    ]))
+                    or hashlib.sha256(archive.read(test_name)).hexdigest() != lock["test_geometry_sha256"]
+                    or hashlib.sha256(archive.read(test_name + ".ids.csv")).hexdigest() != lock["test_id_mapping_sha256"]):
+                raise ValueError(f"{name}: notebook-24 ordered test IDs or geometry hashes differ")
+            members, _ = runner.region_memberships(runner._read_geometry(item["queries_file"]),
+                                                    expected["region_cut"])
+            for seed in c["seeds"]:
+                roles = runner.source_roles(members, seed, c["calibration_fraction"])
+                ids = runner._select(roles.loc[roles.split.eq("calibration"), "qId"],
+                                     c["n_calibration_queries"], seed+913)
+                if not np.array_equal(ids, _id_file(archive, f"{name}/calibration_seed_{seed}.csv.ids.csv")):
+                    raise ValueError(f"{name}: notebook-24 calibration IDs differ for seed {seed}")
+            fine_hashes = {}
+            for method in ("fine_direct", "fine_reference"):
+                hashes = {row["sha256"] for row in lock["payload_files"]
+                          if row["method"] == method and row["component"] == "fine_histogram_bytes"}
+                if len(hashes) != 1:
+                    raise ValueError(f"{name}: notebook-24 must identify one reproducible {method} grid")
+                fine_hashes[method] = hashes.pop()
+            expected.update(matched_archive_sha256=archive_sha,
+                            matched_test_geometry_sha256=lock["test_geometry_sha256"],
+                            matched_fine_sha256=fine_hashes)

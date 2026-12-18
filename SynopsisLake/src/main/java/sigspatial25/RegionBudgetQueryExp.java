@@ -41,9 +41,10 @@ import predictor.SynopsisContext;
  * Existing ApproxQueryExp behavior is unchanged. This entry deliberately loads
  * only the artifacts needed by the selected method, rather than every ARM file.
  *
- * -method exact|source_shape|v1|fine_direct|fine_reference|v1_features
+ * -method exact|arm_direct|source_shape|source_shape_direct|source_shape_direct_gate
+ *         |v1|fine_direct|fine_direct_no_gate|fine_reference|v1_features
  * -queryFile FILE -outFile FILE [-setupOut FILE]
- * -answerHist FILE       compact SLHIST01 H (SS/v1/reference/features only)
+ * -answerHist FILE       compact SLHIST01 H (methods that return or score against H)
  * -sourceDir DIR         src_*.txt needed by full-v1 (no ARM files are read)
  * -modelPath FILE [-propsPath FILE]       saved LightGBM full-v1 regression
  * -shapeDir DIR [-shapePacket FILE]      existing native/child SS payloads
@@ -60,6 +61,8 @@ import predictor.SynopsisContext;
  * scanning raw data. The fifth query column is output-only ground truth; no
  * acceptance rule or feature reads it. Cutoffs are supplied scalars already
  * selected outside this engine. Positive-infinite scores are always rejected.
+ * The three ungated methods skip score computation and never consult cutoffs.
+ * Timed runs still eagerly load the raw points, as for the existing baselines.
  */
 public final class RegionBudgetQueryExp {
     private RegionBudgetQueryExp() { }
@@ -67,12 +70,19 @@ public final class RegionBudgetQueryExp {
     public static void main(String[] args) throws IOException {
         Map<String, String> options = parse(args);
         String method = required(options, "-method");
-        if (!Arrays.asList("exact", "source_shape", "v1", "fine_direct", "fine_reference", "v1_features").contains(method))
+        if (!Arrays.asList("exact", "arm_direct", "source_shape", "source_shape_direct", "source_shape_direct_gate",
+                "v1", "fine_direct", "fine_direct_no_gate", "fine_reference", "v1_features").contains(method))
             throw new IllegalArgumentException("Unknown -method " + method);
         String queryFile = required(options, "-queryFile"), outFile = required(options, "-outFile");
+        boolean exact = method.equals("exact");
+        boolean shapeDirectGate = method.equals("source_shape_direct_gate");
+        boolean shapeDirect = method.equals("source_shape_direct") || shapeDirectGate;
+        boolean fineDirect = method.equals("fine_direct") || method.equals("fine_direct_no_gate");
+        boolean ungated = method.equals("arm_direct") || method.equals("source_shape_direct")
+                || method.equals("fine_direct_no_gate");
         boolean featureMode = method.equals("v1_features");
         boolean scoreOnly = featureMode || bool(options.getOrDefault("-scoreOnly", "false"));
-        if (method.equals("exact") && scoreOnly) throw new IllegalArgumentException("exact has no score-only mode");
+        if (exact && scoreOnly) throw new IllegalArgumentException("exact has no score-only mode");
         double cutoff = number(options.getOrDefault("-cutoff", "-inf"));
         if (Double.isNaN(cutoff)) throw new IllegalArgumentException("cutoff must not be NaN");
         double rate = number(options.getOrDefault("-mergeRate", "1"));
@@ -88,6 +98,7 @@ public final class RegionBudgetQueryExp {
         List<String> stages = new ArrayList<String>();
         long start;
         if (options.containsKey("-gatePath")) {
+            if (ungated) throw new IllegalArgumentException(method + " does not require a gate artifact");
             if (options.containsKey("-cutoff")) throw new IllegalArgumentException("Use -gatePath or -cutoff, not both");
             start = System.nanoTime();
             byte[] gate = Files.readAllBytes(Paths.get(options.get("-gatePath")));
@@ -103,6 +114,7 @@ public final class RegionBudgetQueryExp {
             stages.add(stage("gate_artifact_load", start));
         }
         CountHistogramPayload answerHist = null, fine = null;
+        SourceShapePredictor shape = null;
         SimpleSpatialHistogramOpt[] sources = new SimpleSpatialHistogramOpt[0];
         ErrorPredictor predictor = null;
         QueryErrorEstimator estimator = null;
@@ -110,7 +122,8 @@ public final class RegionBudgetQueryExp {
         List<String> featureNames = null;
         FeatureRegistry.Feature[] features = null;
 
-        if (Arrays.asList("source_shape", "v1", "fine_reference", "v1_features").contains(method)) {
+        if (shapeDirectGate || Arrays.asList("arm_direct", "source_shape", "v1", "fine_reference", "v1_features")
+                .contains(method)) {
             start = System.nanoTime();
             answerHist = CountHistogramPayload.load(required(options, "-answerHist"));
             stages.add(stage("answer_histogram_load", start));
@@ -123,15 +136,16 @@ public final class RegionBudgetQueryExp {
             sources = loadSources(required(options, "-sourceDir"));
             stages.add(stage("source_histograms_load", start));
         }
-        if (method.equals("source_shape")) {
+        if (method.equals("source_shape") || shapeDirect) {
             start = System.nanoTime();
-            predictor = SourceShapePredictor.load(required(options, "-shapeDir"), options.get("-shapePacket"));
+            shape = SourceShapePredictor.load(required(options, "-shapeDir"), options.get("-shapePacket"));
+            if (!shapeDirect) predictor = shape;
             stages.add(stage("source_shape_load", start));
         } else if (method.equals("v1")) {
             start = System.nanoTime();
             predictor = PredictorFactory.predictor(required(options, "-modelPath"), options.get("-propsPath"));
             stages.add(stage("model_load", start));
-        } else if (method.equals("fine_direct") || method.equals("fine_reference")) {
+        } else if (fineDirect || method.equals("fine_reference")) {
             start = System.nanoTime();
             fine = CountHistogramPayload.load(required(options, "-finePath"));
             // Reject SLHIST01 here: only the exact-bin compact fine codec has count bounds.
@@ -189,16 +203,22 @@ public final class RegionBudgetQueryExp {
                 long gateNs = 0, synNs = 0, rawNs = 0;
                 double candidate = Double.NaN, score = Double.NaN, lower = Double.NaN, upper = Double.NaN;
                 long t;
-                if (!method.equals("exact")) {
+                if (!exact) {
                     t = System.nanoTime();
-                    candidate = method.equals("fine_direct") ? fine.count(q[0], q[1], q[2], q[3])
-                            : answerHist.count(q[0], q[1], q[2], q[3]);
+                    if (shapeDirect) candidate = shape.referenceCount(q[0], q[1], q[2], q[3]);
+                    else if (fineDirect) candidate = fine.count(q[0], q[1], q[2], q[3]);
+                    else candidate = answerHist.count(q[0], q[1], q[2], q[3]);
                     synNs = System.nanoTime() - t;
+                }
+                if (!exact && !ungated) {
                     t = System.nanoTime();
-                    if (method.equals("fine_direct")) {
+                    if (fineDirect) {
                         double[] interval = fine.countInterval(q[0], q[1], q[2], q[3]);
                         lower = interval[0]; upper = interval[1];
                         score = CountHistogramPayload.relativeErrorBound(candidate, lower, upper);
+                    } else if (shapeDirectGate) {
+                        double merged = answerHist.count(q[0], q[1], q[2], q[3]);
+                        score = SourceShapePredictor.score(merged, candidate);
                     } else if (method.equals("fine_reference")) {
                         double reference = fine.count(q[0], q[1], q[2], q[3]);
                         score = SourceShapePredictor.score(candidate, reference);
@@ -212,8 +232,7 @@ public final class RegionBudgetQueryExp {
                     } else score = estimator.estimate(q[0], q[1], q[2], q[3]);
                     gateNs = System.nanoTime() - t;
                 }
-                boolean fromSynopsis = !method.equals("exact") && !featureMode
-                        && Double.isFinite(score) && score <= cutoff;
+                boolean fromSynopsis = ungated || (!exact && !featureMode && Double.isFinite(score) && score <= cutoff);
                 double answer = candidate;
                 if (fromSynopsis) accepted++;
                 else if (!scoreOnly) {
@@ -224,11 +243,11 @@ public final class RegionBudgetQueryExp {
                     rawNs = System.nanoTime() - t;
                     fallbacks++;
                 }
-                double estimated = method.equals("exact") || (!fromSynopsis && !scoreOnly) ? 0 : score;
+                double estimated = exact || (!fromSynopsis && !scoreOnly) ? 0 : score;
                 StringBuilder row = new StringBuilder().append(qId).append(',').append(rate).append(',')
                         .append(candidate).append(',').append(answer).append(',').append(fromSynopsis).append(',')
                         .append(estimated).append(',').append(score).append(',')
-                        .append(method.equals("exact") ? Double.NaN : cutoff).append(',')
+                        .append(exact || ungated ? Double.NaN : cutoff).append(',')
                         .append(gateNs).append(',').append(synNs).append(',').append(rawNs).append(',');
                 if (Double.isNaN(q[4])) row.append(',');
                 else row.append(q[4]).append(',').append(relativeError(answer, q[4]));

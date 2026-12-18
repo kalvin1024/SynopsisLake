@@ -39,6 +39,8 @@ from . import sidecar_workflow as prior
 METHODS = ("source_shape", "v1", "fine_direct", "fine_reference")
 MATCHED_REGION_PROTOCOL = 1
 MATCHED_METHODS = ("source_shape", "fine_reference", "fine_direct")
+NO_GATE_METHODS = ("arm_direct", "source_shape_direct", "fine_direct_no_gate")
+DIRECT_MATCHED_METHODS = (*MATCHED_METHODS, "source_shape_direct_gate", *NO_GATE_METHODS)
 MODEL_EXPORT_MODE = "single-write"
 GATE_BYTES = 24  # little-endian float64 cutoff, epsilon, delta, actually loaded
 DEFAULTS = dict(
@@ -274,9 +276,11 @@ def _config(config):
     if c["prior_results_zip"]:
         c["prior_results_zip"] = str(Path(c["prior_results_zip"]).expanduser().resolve())
         selected = tuple(c["methods"] if c["methods"] is not None else MATCHED_METHODS)
-        if len(selected) != len(MATCHED_METHODS) or set(selected) != set(MATCHED_METHODS):
-            raise ValueError("The SS-matched study requires source_shape, fine_reference and fine_direct")
-        c["methods"] = list(MATCHED_METHODS)
+        options = (MATCHED_METHODS, DIRECT_MATCHED_METHODS)
+        ordered = next((v for v in options if len(selected) == len(v) and set(selected) == set(v)), None)
+        if ordered is None:
+            raise ValueError("The SS-matched study requires the complete baseline or direct comparison methods")
+        c["methods"] = list(ordered)
         budgets = c["dataset_budget_bytes"]
         datasets = {d["dataset"] for d in c["datasets"]}
         if not isinstance(budgets, dict) or set(budgets) != datasets or any(
@@ -288,6 +292,10 @@ def _config(config):
         if c["dataset_budget_bytes"] is not None or c["methods"] is not None:
             raise ValueError("Per-dataset budgets and method selection require prior_results_zip")
         c["methods"] = list(METHODS if c["include_fine_reference"] else METHODS[:3])
+    if c.get("matched_results_zip"):
+        if "source_shape_direct_gate" not in c["methods"]:
+            raise ValueError("matched_results_zip is for the Source Shape direct comparison")
+        c["matched_results_zip"] = str(Path(c["matched_results_zip"]).expanduser().resolve())
     return c
 
 
@@ -356,7 +364,11 @@ def _java(c, classpath, folder, method, query_file, *, seed=None, repeat=None,
     (folder/"stdout.log").write_text(result.stdout); (folder/"stderr.log").write_text(result.stderr)
     if result.returncode:
         raise RuntimeError(method+" Java execution failed: "+result.stderr[-3500:])
-    frame = pd.read_csv(output)
+    # Preserve Java's exact doubles for direct-generation calibration ties.
+    # The original notebook entry points retain their historical CSV reader.
+    direct = method in NO_GATE_METHODS or method == "source_shape_direct_gate"
+    extended = "source_shape_direct_gate" in (c.get("methods") or ())
+    frame = pd.read_csv(output, float_precision="round_trip" if direct or extended else None)
     if timed: frame.to_parquet(folder/"answers.parquet", index=False)
     ended = time.perf_counter()
     record = dict(method=method, seed=seed, repeat=repeat, java_s=java_end-begin,
@@ -490,6 +502,9 @@ def _prepare_dataset(c, item, root, classpath):
     if not len(test_ids): raise ValueError("No wholly eastern test queries: "+item["dataset"])
     test_file = folder/"test_queries_geometry_only.csv"
     _query_file(test_file, members, test_ids)
+    if (matched is not None and matched.get("matched_test_geometry_sha256")
+            and _sha(test_file) != matched["matched_test_geometry_sha256"]):
+        raise ValueError(f"{item['dataset']}: rebuilt notebook-24 test geometry differs")
     west_ids = members.loc[members.region.eq("west"), "qId"].to_numpy(int)
     west_truth = _west_labels(item["queries_file"], west_ids)
     audit_ids = _select(west_ids, min(32,len(west_ids)), 9311)
@@ -566,25 +581,49 @@ def _prepare_dataset(c, item, root, classpath):
 def _paths(info, method, seed):
     p = info["payload"]
     common = {"answerHist":p/"H.hist", "mergeRate":info["actual_rate"]}
-    if method == "source_shape": return {**common, "shapeDir":p/"source_shape/native", "shapePacket":p/"source_shape/shape.bin"}
+    if method in ("source_shape", "source_shape_direct_gate", "source_shape_direct"):
+        paths = {"shapeDir":p/"source_shape/native", "shapePacket":p/"source_shape/shape.bin",
+                 "mergeRate":info["actual_rate"]}
+        return paths if method == "source_shape_direct" else {**common, **paths}
+    if method == "arm_direct": return common
     if method == "v1": return {**common, "sourceDir":p/"sources", "modelPath":info["models"][seed]/"model.txt", "propsPath":info["models"][seed]/"model.properties"}
-    if method == "fine_direct": return {"finePath":p/"fine_direct.counts"}
+    if method in ("fine_direct", "fine_direct_no_gate"): return {"finePath":p/"fine_direct.counts"}
     if method == "fine_reference": return {**common, "finePath":p/"fine_reference.counts"}
     return {}
 
 
 def _files_for(info, method, seed, gate):
     p=info["payload"]
-    files=[("gate_bytes", gate)]
-    if method != "fine_direct": files.append(("histogram_bytes", p/"H.hist"))
+    files=[("gate_bytes", gate)] if gate is not None else []
+    if method not in ("fine_direct", "fine_direct_no_gate", "source_shape_direct"):
+        files.append(("histogram_bytes", p/"H.hist"))
     if method == "v1":
         files += [("source_histogram_bytes", q) for q in sorted((p/"sources").glob("src_*.txt"))]
         files += [("model_bytes", info["models"][seed]/"model.txt"), ("model_properties_bytes", info["models"][seed]/"model.properties")]
-    elif method == "source_shape":
+    elif method in ("source_shape", "source_shape_direct_gate", "source_shape_direct"):
         files += [("source_summary_bytes", q) for q in sorted((p/"source_shape/native").glob("*")) if q.is_file()]
         files += [("ss_packet_bytes", p/"source_shape/shape.bin")]
-    else: files.append(("fine_histogram_bytes", p/("fine_direct.counts" if method == "fine_direct" else "fine_reference.counts")))
+    elif method in ("fine_direct", "fine_direct_no_gate", "fine_reference"):
+        name = "fine_reference.counts" if method == "fine_reference" else "fine_direct.counts"
+        files.append(("fine_histogram_bytes", p/name))
     return files
+
+
+def _payload_cost(info, method, seed, gate, budget):
+    components = {key: 0 for key in (
+        "histogram_bytes", "source_histogram_bytes", "source_summary_bytes", "ss_packet_bytes",
+        "model_bytes", "model_properties_bytes", "fine_histogram_bytes", "gate_bytes")}
+    files = []
+    for component, path in _files_for(info, method, seed, gate):
+        size = path.stat().st_size
+        components[component] += size
+        files.append(dict(dataset=info["dataset"], seed=seed, method=method, component=component,
+                          path=str(path), bytes=size, sha256=_sha(path)))
+    used = sum(components.values())
+    if used > budget:
+        raise AssertionError("Runtime payload exceeds common total cap")
+    return dict(dataset=info["dataset"], seed=seed, method=method, total_budget_bytes=budget,
+                **components, used_bytes=used, unused_bytes=budget-used), files
 
 
 def _freeze_dataset(c, info, budget, classpath, methods):
@@ -619,17 +658,24 @@ def _freeze_dataset(c, info, budget, classpath, methods):
     if "fine_reference" in methods:
         reference_info=fine.build_fine_histogram(info["raw_paths"], root, budget-hbytes-GATE_BYTES,
             p/"fine_reference.counts", chunk_size=c["chunk_size"])
+    if matched is not None:
+        for method, digest in matched.get("matched_fine_sha256", {}).items():
+            if _sha(p/f"{method}.counts") != digest:
+                raise ValueError(f"{info['dataset']}: rebuilt notebook-24 {method} grid differs")
     _json(folder/"fine_construction.json",dict(direct=fine_info,reference=reference_info))
     offline=[dict(dataset=info["dataset"],phase="source_shape_construction",seconds=shape_meta["construction_seconds"]),
              dict(dataset=info["dataset"],phase="fine_direct_construction",seconds=fine_info["construction_seconds"])]
     if reference_info:offline.append(dict(dataset=info["dataset"],phase="fine_reference_construction",seconds=reference_info["construction_seconds"]))
     gates, cal_records, costs, files, cal_scores = {}, [], [], [], []
+    gated_methods = tuple(method for method in methods if method not in NO_GATE_METHODS)
     for seed in c["seeds"]:
         cal_ids = info["calibration_ids"][seed]
         truth = np.array([info["west_truth"][int(q)] for q in cal_ids])
-        for method in methods:
+        for method in gated_methods:
             frame, cal_time = _java(c, classpath, folder/"calibration"/f"seed_{seed}"/method, method,
                 folder/f"calibration_seed_{seed}.csv", seed=seed, paths=_paths(info,method,seed),score_only=True)
+            if not np.array_equal(frame.qId.to_numpy(), np.arange(len(cal_ids))):
+                raise ValueError("Java returned different western calibration rows or order")
             error = relative_error(frame.candidate,truth)
             threshold = choose_cutoff(frame.errorScore,error,c["epsilon"],c["delta"])
             gate = p/f"gate_{method}_seed_{seed}.bin"
@@ -643,14 +689,12 @@ def _freeze_dataset(c, info, budget, classpath, methods):
                 calibration_queries=len(frame),accepted_count=int(accept.sum()),accepted_bad_count=int((accept & (error>c["epsilon"])).sum()),
                 violation=float((error[accept]>c["epsilon"]).mean()) if accept.any() else np.nan,
                 labels_region="west only",gate_sha256=_sha(gate)))
-            components={k:0 for k in ("histogram_bytes","source_histogram_bytes","source_summary_bytes","ss_packet_bytes","model_bytes","model_properties_bytes","fine_histogram_bytes","gate_bytes")}
-            for component,path in _files_for(info,method,seed,gate):
-                size=path.stat().st_size;components[component]+=size
-                files.append(dict(dataset=info["dataset"],seed=seed,method=method,component=component,path=str(path),bytes=size,sha256=_sha(path)))
-            used=sum(components.values())
-            if used>budget: raise AssertionError("Runtime payload exceeds common total cap")
-            costs.append(dict(dataset=info["dataset"],seed=seed,method=method,total_budget_bytes=budget,
-                **components,used_bytes=used,unused_bytes=budget-used))
+            cost, charged = _payload_cost(info, method, seed, gate, budget)
+            costs.append(cost); files.extend(charged)
+    for method in methods:
+        if method in NO_GATE_METHODS:
+            cost, charged = _payload_cost(info, method, None, None, budget)
+            costs.append(cost); files.extend(charged)
     pd.DataFrame(cal_records).to_csv(folder/"calibration.csv",index=False)
     pd.DataFrame(cal_records).to_csv(folder/"frozen_gates.csv",index=False)
     pd.DataFrame(costs).to_csv(folder/"payload_costs.csv",index=False)
@@ -672,6 +716,15 @@ def _freeze_dataset(c, info, budget, classpath, methods):
             previous_east_ids_sha256=_sha(folder/"previous_east_query_ids.csv"),
             previous_east_ids_excluded=len(matched["previous_ids"]),
             original_H_sha256=matched["h_sha256"], ss_payload_matches_prior=True)
+        if matched.get("matched_archive_sha256"):
+            lock["matched_archive_sha256"] = matched["matched_archive_sha256"]
+    if "source_shape_direct_gate" in methods:
+        lock.update(
+            source_shape_direct=dict(answer="Source Shape R", score=None, merged_histogram_required=False),
+            source_shape_direct_gate=dict(answer="Source Shape R", score="abs(H-R)/max(R,1)",
+                                          calibration_error="relative error of R", merged_histogram_required=True),
+            direct_representation_reallocation=False,
+        )
     _json(folder/"protocol.json",lock)
     info["protocol_sha256"]=_sha(folder/"protocol.json")
 
@@ -697,8 +750,9 @@ def _evaluate_dataset(c,info,classpath,methods):
             raise RuntimeError("Raw data changed after source-summary construction: "+item["raw_path"])
     for repeat in range(c["repeats"]):
         jobs.append(("exact",None,repeat))
+        jobs.extend((method, None, repeat) for method in methods if method in NO_GATE_METHODS)
         for seed in c["seeds"]:
-            jobs += [(method,seed,repeat) for method in methods]
+            jobs += [(method,seed,repeat) for method in methods if method not in NO_GATE_METHODS]
     jobs=[jobs[i] for i in np.random.default_rng(82713).permutation(len(jobs))]
     _json(folder/"execution_order.json",jobs)
     records=[];frames={};phases=[]
@@ -711,7 +765,8 @@ def _evaluate_dataset(c,info,classpath,methods):
         label=f"{method}_seed_{seed}_repeat_{repeat}"
         frame,record=_java(c,classpath,folder/"timed"/label,method,info["test_file"],seed=seed,repeat=repeat,
             paths=_paths(info,method,seed),gate=gate,data_dir=info["data_dir"],n_files=len(info["sources"]),timed=True)
-        if len(frame)!=len(info["test_ids"]):raise ValueError("Java returned a different test query count")
+        if not np.array_equal(frame.qId.to_numpy(), np.arange(len(info["test_ids"]))):
+            raise ValueError("Java returned different test query rows or order")
         frame["source_qId"]=info["test_ids"]
         if (method,seed) in frames:
             for key in ("candidate","answer","errorScore","fromSynopsis"):
@@ -727,6 +782,16 @@ def _evaluate_dataset(c,info,classpath,methods):
     phase_table=pd.DataFrame(phases);phase_table.to_csv(folder/"phase_timing.csv",index=False)
     truth=frames["exact",None].answer.to_numpy(float)
     if not np.isfinite(truth).all() or (truth<0).any():raise ValueError("Invalid real exact counts")
+    if "source_shape_direct_gate" in methods:
+        for seed in c["seeds"]:
+            for seeded, direct in (("source_shape_direct_gate", "source_shape_direct"),
+                                   ("source_shape", "arm_direct"),
+                                   ("fine_direct", "fine_direct_no_gate")):
+                if not np.array_equal(frames[seeded, seed].candidate, frames[direct, None].candidate):
+                    raise ValueError(f"{seeded} and {direct} returned different approximate candidates")
+            if not np.array_equal(frames["source_shape_direct_gate", seed].errorScore,
+                                  frames["source_shape", seed].errorScore):
+                raise ValueError("Source Shape disagreement score changed with the answer method")
     pd.DataFrame({"source_qId":info["test_ids"],"truth":truth}).to_csv(folder/"test_labels_after_freeze.csv",index=False)
     exact_time=float(timing.loc[timing.method.eq("exact"),"total_s"].median())
     costs=pd.read_csv(folder/"payload_costs.csv");summaries=[];quality=[];slices=[]
@@ -734,6 +799,9 @@ def _evaluate_dataset(c,info,classpath,methods):
         accepted=_accepted(frame)
         if method=="exact":
             if accepted.any() or not np.array_equal(frame.answer,truth):raise ValueError("Exact parity failed")
+        elif method in NO_GATE_METHODS:
+            if not accepted.all() or not np.array_equal(frame.answer, frame.candidate):
+                raise ValueError("A direct method failed to return its approximate candidate")
         else:
             threshold=struct.unpack("<ddd",info["gates"][seed,method].read_bytes())[0]
             score=frame.errorScore.to_numpy(float)
@@ -743,7 +811,7 @@ def _evaluate_dataset(c,info,classpath,methods):
         if ((frame.rawNs.to_numpy(float)[~accepted]<=0).any() or (frame.rawNs.to_numpy(float)[accepted]!=0).any()):
             raise ValueError("Raw scan timings disagree with fallback decisions")
         group=timing[timing.method.eq(method)]
-        if method!="exact":group=group[group.seed.eq(seed)]
+        group=group[group.seed.isna()] if seed is None else group[group.seed.eq(seed)]
         total=float(group.total_s.median())
         stage=phase_table[phase_table.method.eq(method)]
         stage=stage[stage.seed.isna()] if seed is None else stage[stage.seed.eq(seed)]
@@ -761,8 +829,14 @@ def _evaluate_dataset(c,info,classpath,methods):
             raw_fallback_queries=int((~accepted).sum()),raw_points_scanned=int((~accepted).sum())*int(info["raw_rows"]),
             raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],**_resource_summary(group),
             answer_source="fine histogram F" if method=="fine_direct" else "raw exact" if method=="exact" else "original H")
+            raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],
+            answer_source={
+                "exact":"raw exact", "fine_direct":"fine histogram F", "fine_direct_no_gate":"fine histogram F",
+                "source_shape_direct":"Source Shape R", "source_shape_direct_gate":"Source Shape R",
+            }.get(method, "original H"))
         if method!="exact":
-            cost=costs[costs.method.eq(method)&costs.seed.eq(seed)].iloc[0]
+            seed_mask = costs.seed.isna() if seed is None else costs.seed.eq(seed)
+            cost=costs[costs.method.eq(method)&seed_mask].iloc[0]
             result.update({k:cost[k] for k in costs.columns if k.endswith("bytes")})
         else:result.update(total_budget_bytes=int(costs.total_budget_bytes.iloc[0]),used_bytes=0,unused_bytes=int(costs.total_budget_bytes.iloc[0]))
         summaries.append(result)
@@ -801,7 +875,9 @@ def _report(root,summary,*,matched=False):
     pd.DataFrame(contrast).to_csv(root/"dataset_contrast.csv",index=False)
     tables=summary[["dataset","seed","method","coverage","accepted_count","accepted_bad_count","violation","fallback_count","batch_median_s","exact_batch_median_s","seconds_saved_vs_exact","used_bytes",*[k for k in ("cpu_median_s","raw_load_mode","raw_loaded_runs","raw_bytes_loaded_median_mib","logical_read_median_mib") if k in summary]]].copy()
     design = (
-        "Calibration uses only western query labels. Each dataset's three methods share its prior Source Shape byte ceiling. Eastern queries exclude the previous test IDs. Both datasets' gates freeze before Java scans the east for truth.\n\n"
+        "Calibration uses only western query labels. Each dataset's "
+        + ("methods" if summary.method.eq("source_shape_direct").any() else "three methods")
+        + " share its prior Source Shape byte ceiling. Eastern queries exclude the previous test IDs. Both datasets' gates freeze before Java scans the east for truth.\n\n"
         if matched else
         "Training and calibration use only whole-rectangle western queries. Eastern truth is generated by real Java exact scans after models, global budget, representations and gates are frozen. All rows share one total-byte ceiling.\n\n"
     )
@@ -831,6 +907,12 @@ def _archive(root,c):
             if c["prior_results_zip"]:
                 for rel in ("ml/region_budget_matched_inputs.py", "ml/region_budget_matched_report.py"):
                     z.write(Path(c["repo_root"])/rel, "implementation/"+rel)
+            if "source_shape_direct_gate" in c["methods"]:
+                for rel in ("ml/notebooks/25_ss_direct_region_budget.py", "ml/source_shape_direct_analysis.py",
+                            "ml/source_shape_reference_replay.py", "ml/source_shape_direct_table.py",
+                            "docs/source_shape_direct_experiment.md"):
+                    p = Path(c["repo_root"])/rel
+                    if p.is_file(): z.write(p, "implementation/"+rel)
         dest=root/"region_budget_results.zip"
         with tmp.open("rb") as src,dest.open("wb") as out:shutil.copyfileobj(src,out)
     finally:tmp.unlink(missing_ok=True)
@@ -843,6 +925,10 @@ def run_suite(config):
     matched = bool(c["prior_results_zip"])
     if matched:
         prior_metadata = _matched_prior(c, inputs)
+        if c.get("matched_results_zip"):
+            from .region_budget_matched_inputs import verify_matched_archive
+
+            verify_matched_archive(c, inputs, prior_metadata)
         for item in inputs:
             item["matched_prior"] = prior_metadata[item["dataset"]]
     output=Path(c["output_root"]);output.mkdir(parents=True,exist_ok=True)
@@ -853,6 +939,8 @@ def run_suite(config):
     if matched:
         state.update(protocol_version=MATCHED_REGION_PROTOCOL, prior_archive_sha256=next(iter(prior_metadata.values()))["archive_sha256"],
             selected_methods=c["methods"], prior_test_ids_excluded=True)
+        if c.get("matched_results_zip"):
+            state["matched_archive_sha256"] = next(iter(prior_metadata.values()))["matched_archive_sha256"]
     _json(root/"manifest.json",state)
     print("Run directory:",root,flush=True)
     try:

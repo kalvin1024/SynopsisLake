@@ -156,7 +156,7 @@ public class ErrorPredictionLogExp extends CountHistExp {
 			}
 			first = false;
 
-			SimpleSpatialHistogramOpt arm = buildArm(srcHists);
+			SimpleSpatialHistogramOpt arm = buildArm(this, srcHists);
 			writeHist(this.outDir + "arm_" + lonRes + ".txt", arm, mergeRate);
 			if (strategy != null) {
 				SimpleSpatialHistogramOpt chosen = strategy.policy == null ? arm
@@ -222,10 +222,10 @@ public class ErrorPredictionLogExp extends CountHistExp {
 	}
 
 	/** Same steps as DataDrivenRangeQueryMergingRateExp.mergedPrecisionExp for alignCombineHist. */
-	private SimpleSpatialHistogramOpt buildArm(SimpleSpatialHistogramOpt[] srcHists) {
-		ArrayList<double[]> alignCombineSolutions = dataDrivenAlignSolution(srcHists);
-		SimpleSpatialHistogramOpt alignCombineHist = new SimpleSpatialHistogramOpt(MinMinLon, MinMinLat, MaxMaxLon,
-				MaxMaxLat, alignCombineSolutions.get(0).length - 1, alignCombineSolutions.get(1).length - 1,
+	static SimpleSpatialHistogramOpt buildArm(CountHistExp exp, SimpleSpatialHistogramOpt[] srcHists) {
+		ArrayList<double[]> alignCombineSolutions = exp.dataDrivenAlignSolution(srcHists);
+		SimpleSpatialHistogramOpt alignCombineHist = new SimpleSpatialHistogramOpt(exp.MinMinLon, exp.MinMinLat,
+				exp.MaxMaxLon, exp.MaxMaxLat, alignCombineSolutions.get(0).length - 1, alignCombineSolutions.get(1).length - 1,
 				alignCombineSolutions.get(0), alignCombineSolutions.get(1));
 		for (int sId = 0; sId < srcHists.length; sId++) {
 			alignCombineHist.aggregateHistogramSep(srcHists[sId]);
@@ -327,7 +327,7 @@ public class ErrorPredictionLogExp extends CountHistExp {
 		return new BetaDistribution(param, param);
 	}
 
-	private static double[] distinctBoundaries(SimpleSpatialHistogramOpt[] hists, boolean lon) {
+	static double[] distinctBoundaries(SimpleSpatialHistogramOpt[] hists, boolean lon) {
 		TreeSet<Double> set = new TreeSet<Double>();
 		for (SimpleSpatialHistogramOpt h : hists) {
 			for (double b : lon ? h.getLonBoundary() : h.getLatBoundary()) {
@@ -347,7 +347,7 @@ public class ErrorPredictionLogExp extends CountHistExp {
 	}
 
 	/** Line 1 merge rate, line 2 lon boundaries, line 3 lat boundaries, then one row of counts per lon bucket. */
-	private static void writeHist(String path, SimpleSpatialHistogramOpt hist, double rate) throws IOException {
+	static void writeHist(String path, SimpleSpatialHistogramOpt hist, double rate) throws IOException {
 		FileWriter w = new FileWriter(path);
 		w.write(rate + "\n");
 		w.write(join(hist.getLonBoundary()) + "\n");
