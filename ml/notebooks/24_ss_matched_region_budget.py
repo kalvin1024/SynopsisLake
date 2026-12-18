@@ -78,6 +78,8 @@ DEFAULTS = {
     "prior_results_zip": "",
     "output_root": "",
     "dataset": "both",
+    "raw_load": "eager",        # lazy = read raw points only at the first fallback (none if nothing falls back)
+    "resource_metrics": "true", # CPU, /proc read bytes, peak memory and raw-load accounting per batch
     "java": "java",
     "javac": "javac",
     "math3_path": "",
@@ -132,6 +134,7 @@ config = dict(
     seeds=[0, 1, 2], epsilon=0.25, delta=0.05, merge_rate=0.2,
     n_test_queries=2000, n_calibration_queries=0, calibration_fraction=2 / 7,
     repeats=3, chunk_size=250000, shape_packet_budget_bytes=0,
+    raw_load=get("raw_load") or "eager", resource_metrics=get("resource_metrics") or "true",
     java=get("java"), javac=get("javac"), classpath=get("classpath"),
     math3_path=get("math3_path") or f"{volume}/jars/commons-math3-3.6.1.jar",
 )
