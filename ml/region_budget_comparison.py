@@ -828,8 +828,6 @@ def _evaluate_dataset(c,info,classpath,methods):
             exact_cpu_median_s=float(timing.loc[timing.method.eq("exact"),"cpu_s"].median()),
             raw_fallback_queries=int((~accepted).sum()),raw_points_scanned=int((~accepted).sum())*int(info["raw_rows"]),
             raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],**_resource_summary(group),
-            answer_source="fine histogram F" if method=="fine_direct" else "raw exact" if method=="exact" else "original H")
-            raw_rows=info["raw_rows"],raw_file_bytes=info["raw_file_bytes"],
             answer_source={
                 "exact":"raw exact", "fine_direct":"fine histogram F", "fine_direct_no_gate":"fine histogram F",
                 "source_shape_direct":"Source Shape R", "source_shape_direct_gate":"Source Shape R",
