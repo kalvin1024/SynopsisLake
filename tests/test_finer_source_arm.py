@@ -1,4 +1,5 @@
-"""Checks for the finer per-file histogram experiment (notebook 27): byte accounting, scales, gate score, cohort."""
+"""Checks for the finer per-file histogram experiment (notebook 27): byte accounting, scales, the file-by-file
+sum, gate score, cohort."""
 import math
 from pathlib import Path
 import tempfile
@@ -60,6 +61,15 @@ class FinerSourceArmTests(unittest.TestCase):
         # A query covering cell 0 fully and half of cell 1: L = 2.5, U = 3.25, answer clamped into [L, U].
         score = fsa.interval_score(hist, (0, 1.5, 0, 1), 2.875)
         self.assertAlmostEqual(score, max((2.875 - 2.5) / 2.5, (3.25 - 2.875) / 3.25))
+
+    def test_source_sum_reads_each_file_on_its_own_and_adds(self):
+        a = (1.0, np.array([0., 1., 2.]), np.array([0., 2.]), np.array([[4.], [8.]]))      # two 1x2 cells
+        b = (1.0, np.array([1., 3.]), np.array([0., 1., 2.]), np.array([[6., 2.]]))        # one 2x1 cell pair
+        q = (0.5, 1.5, 0., 1.)            # half of a's left cell in x, half in y; same for its right cell
+        # a: 4 * 0.5 * 0.5 + 8 * 0.5 * 0.5 = 3; b: x covers [1, 1.5] of [1, 3] -> 0.25, y covers row 0 fully -> 6 * 0.25
+        self.assertAlmostEqual(fsa.source_sum([a, b], q), 3 + 1.5)
+        self.assertEqual(fsa.source_sum([a, b], (5, 6, 5, 6)), 0.0)                       # outside every file
+        self.assertAlmostEqual(fsa.source_sum([a], (-1, 3, -1, 3)), 12.0)                  # covers file a fully
 
     @unittest.skipUnless(AUTHORS_QUERIES.is_file(), "authors' query file not in this checkout")
     def test_rebuilt_cohort_is_eastern_disjoint_and_uses_western_calibration(self):

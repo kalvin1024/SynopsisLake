@@ -1,8 +1,15 @@
-"""Experiment: finer per-file histograms merged through ARM, at Source Shape's storage (held-out regions).
+"""Experiment: finer per-file histograms at Source Shape's storage, read file by file and merged through ARM.
 
 Question (reviewer): Source Shape gives most source cells three 2x2 child counts, which looks like a per-file
-histogram twice as fine per side. If the lake spent the same bytes on finer per-file histograms and kept ARM,
-would the merged answers be as good?
+histogram twice as fine per side. If the lake spent the same bytes on finer per-file histograms, would their
+answers be as good? Two readings of the same finer histograms:
+  * file-by-file sum, no ARM: each source histogram estimates its part of the query (uniform within cells) and the
+    estimates are added, as Source Shape's direct answer R is. Storage is the four source histograms only, compared
+    with R's bytes (cap - H - gate). The logger already writes this sum for every query (rows.csv, srcSumEst);
+    it is checked here against an independent Python sum of the logger's src_*.txt histograms.
+  * merged through ARM, as below. At full retention (no cells merged) ARM's answer equals the file-by-file sum:
+    splitting a cell uniformly and adding the pieces gives the cell's uniform estimate. The run records the
+    largest gap for every unmerged target.
 
 For each scale f, every source histogram gets floor(f * native resolution) cells per side. The unchanged Java
 logger (sigspatial25.ErrorPredictionLogExp, default mode like the team's ml_xy job) builds them from the raw points
@@ -126,6 +133,35 @@ def interval_score(hist, q, answer):
     return math.inf if a > 0 else 0.
 
 
+def source_sum(hists, q):
+    """Read each source histogram on its own (points uniform within a cell) and add the estimates: no ARM."""
+    total = 0.
+    for _, bx, by, counts in hists:
+        i0, i1, fx = features._overlap(bx, q[0], q[1])
+        j0, j1, fy = features._overlap(by, q[2], q[3])
+        total += float(fx @ counts[i0:i1 + 1, j0:j1 + 1] @ fy)
+    return total
+
+
+def evaluate_file_sum(out, cohort, gt, geometry, local_ids, rtol=1e-9):
+    """No-ARM row: the logger's srcSumEst (identical at every merged size), checked against source_sum()."""
+    rows = pd.read_csv(Path(out) / "rows.csv", usecols=["lonRes", "qId", "srcSumEst"])
+    spread = float(rows.groupby("qId").srcSumEst.agg(lambda v: v.max() - v.min()).max())
+    est = rows[rows.lonRes.eq(rows.lonRes.iloc[0])].set_index("qId").srcSumEst
+    test = np.asarray(cohort["test"])
+    answers = est.loc[[local_ids[i] for i in test]].to_numpy(float)
+    hists = [features.load_hist(p) for p in sorted(Path(out).glob("src_*.txt"))]
+    python = np.array([source_sum(hists, geometry[i]) for i in test])
+    gap = float(np.max(np.abs(python - answers) / np.maximum(1., np.abs(answers))))
+    if spread > 0 or gap > rtol:
+        raise RuntimeError(f"file-by-file sum check failed in {out}: spread {spread}, Python-Java gap {gap}")
+    err = rb.relative_error(answers, gt[test])
+    return dict(merged="none (file-by-file sum)", merge_rate=float("nan"), merged_bytes=0,
+                mean_rel_err=float(np.mean(err)), median_rel_err=float(np.median(err)),
+                no_gate_violations=int((err > EPS).sum()), no_gate_risk=float((err > EPS).mean() * 100),
+                arm_file="", python_java_gap=gap), pd.Series(answers, index=test)
+
+
 def evaluate(out, lonres, cohort, gt, geometry, local_ids, gated=True):
     """Rows for one logger output at merged resolution lonres. local_ids maps source qId -> logger qId."""
     rows = pd.read_csv(Path(out) / "rows.csv", usecols=["lonRes", "qId", "est"])
@@ -137,6 +173,7 @@ def evaluate(out, lonres, cohort, gt, geometry, local_ids, gated=True):
     err = rb.relative_error(answers(test), gt[test])
     result = dict(merged=f"{hist[3].shape[0]}x{hist[3].shape[1]}", merge_rate=float(hist[0]),
                   merged_bytes=slhist_bytes(*hist[3].shape), mean_rel_err=float(np.mean(err)),
+                  median_rel_err=float(np.median(err)),
                   no_gate_violations=int((err > EPS).sum()), no_gate_risk=float((err > EPS).mean() * 100),
                   arm_file=str(arm))
     if gated:
@@ -208,6 +245,8 @@ def run_dataset(item, cohort, cap, classpath, work, *, java="java", xmx="16g", c
         keep = {c.strip().lower() for c in configs if c.strip()}
         plan = {k: v for k, v in plan.items() if k in keep or ("ss" in keep and k == f"x{f_ss:.2f}")}
     results = []
+    test = np.asarray(cohort["test"])
+    answers = pd.DataFrame({"qId": test, "exact": gt[test]})
     for name, f in plan.items():
         res = scaled(base, f)
         sb = sources_bytes(res)
@@ -219,14 +258,33 @@ def run_dataset(item, cohort, cap, classpath, work, *, java="java", xmx="16g", c
         targets.append(("largest merge within cap", t_fit))
         if name != "native" and f in (2.0, f_ss) and not fits_unmerged:
             targets.append(("unmerged, ignoring cap (ceiling)", lon))
-        for label, t in targets:
+        for k, (label, t) in enumerate(targets):
             out = work / f"{name}_T{t}"
             if not (out / "rows.csv").is_file():
                 run_logger(classpath, raw_dir, n_files, res, subset, out, t, max(1, lon - t), java, xmx)
+            if k == 0:                            # the file-by-file sum does not depend on the merged size
+                r, per_query = evaluate_file_sum(out, cohort, gt, geometry, local_ids)
+                answers[f"file_sum_{name}"] = per_query.to_numpy()
+                results.append(dict(dataset=item["dataset"], scale=name, source_res="/".join(map(str, res)),
+                                    target="file-by-file sum, no ARM", source_bytes=sb, **r, total_bytes_no_gate=sb,
+                                    within_cap=sb <= cap, r_bytes=per_file_cap, within_r_bytes=sb <= per_file_cap,
+                                    cap=cap))
+                log(f"  {name:>7} sources {sb:>10,} B | {'file-by-file sum, no ARM':<33} {'none':>9} | "
+                    f"no gate: {r['no_gate_violations']:>4} of {len(test)} above 25% ({r['no_gate_risk']:.2f}%), "
+                    f"median error {r['median_rel_err'] * 100:.2f}% | within R's {per_file_cap:,} B: "
+                    f"{sb <= per_file_cap} | Python check gap {r['python_java_gap']:.1e}")
             r = evaluate(out, t, cohort, gt, geometry, local_ids, gated=gated and "ceiling" not in label)
+            if t == lon:                          # full retention: ARM's answer should equal the file-by-file sum
+                logged = pd.read_csv(out / "rows.csv", usecols=["lonRes", "est", "srcSumEst"])
+                logged = logged[logged.lonRes.eq(t)]
+                r["full_retention_vs_file_sum_gap"] = float(
+                    ((logged.est - logged.srcSumEst).abs() / logged.srcSumEst.abs().clip(lower=1)).max())
+                log(f"  check: ARM at full retention vs file-by-file sum, largest relative gap over "
+                    f"{len(logged):,} logged queries: {r['full_retention_vs_file_sum_gap']:.1e}")
             total = sb + r["merged_bytes"]
             row = dict(dataset=item["dataset"], scale=name, source_res="/".join(map(str, res)), target=label,
-                       source_bytes=sb, **r, total_bytes_no_gate=total, within_cap=total + GATE_BYTES <= cap, cap=cap)
+                       source_bytes=sb, **r, total_bytes_no_gate=total, within_cap=total + GATE_BYTES <= cap,
+                       r_bytes=per_file_cap, cap=cap)
             results.append(row)
             log(f"  {name:>7} sources {sb:>10,} B | {label:<33} {r['merged']:>9} | "
                 f"no gate: {r['no_gate_violations']:>4} of {len(cohort['test'])} above 25% "
@@ -239,6 +297,7 @@ def run_dataset(item, cohort, cap, classpath, work, *, java="java", xmx="16g", c
                     f"(paper: {expected})")
                 if not same or (expected is not None and r["no_gate_violations"] != expected):
                     raise RuntimeError("Rebuilt H or the test cohort does not match the paper's run; stop here.")
+    answers.to_csv(work / "file_sum_answers.csv", index=False)
     return pd.DataFrame(results)
 
 
@@ -247,20 +306,28 @@ def paper_rows(table):
     out = []
     for r in table.itertuples():
         scale = "native" if r.scale == "native" else f"{r.scale} finer"
-        out.append(dict(Dataset=r.dataset, Method=f"Per-file histograms {scale} ({r.source_res}), ARM {r.target}",
+        how = r.target if r.target.startswith("file-by-file") else f"ARM {r.target}"
+        out.append(dict(Dataset=r.dataset, Method=f"Per-file histograms {scale} ({r.source_res}), {how}",
                         Bytes=f"{r.total_bytes_no_gate:,}", Merged=r.merged, Accepted=2000,
-                        Violations=r.no_gate_violations, **{"Cov. (%)": 100.0, "Risk (%)": round(r.no_gate_risk, 2)},
+                        Violations=r.no_gate_violations, **{"Cov. (%)": 100.0, "Risk (%)": round(r.no_gate_risk, 2),
+                                                            "Median error (%)": round(r.median_rel_err * 100, 2)},
                         Within_cap=r.within_cap))
     return pd.DataFrame(out)
 
 
-def save(table, folder):
+def save(table, folder, work=None):
     folder = Path(folder)
     folder.mkdir(parents=True, exist_ok=True)
+    for dataset in table.dataset.unique() if work else ():
+        per_query = Path(work) / dataset / "file_sum_answers.csv"
+        if per_query.is_file():
+            shutil.copy(per_query, folder / f"{dataset}_file_sum_answers.csv")
     table.to_csv(folder / "finer_source_arm_results.csv", index=False)
     paper_rows(table).to_csv(folder / "finer_source_arm_paper_rows.csv", index=False)
     (folder / "README.json").write_text(json.dumps(dict(
-        question="finer per-file histograms merged through ARM, at Source Shape storage, held-out east",
-        epsilon=EPS, delta=DELTA, storage="SLHIST01 source histograms + merged histogram (+24 gate bytes)",
+        question="finer per-file histograms at Source Shape storage, read file by file (no ARM) and merged "
+                 "through ARM, held-out east",
+        epsilon=EPS, delta=DELTA, storage="SLHIST01 source histograms (+ merged histogram for ARM rows, +24 gate bytes when gated); "
+                "file-by-file rows are compared with R's bytes (cap - H - gate)",
         labels="eastern labels only for evaluation; gate cutoffs from western calibration IDs"), indent=1))
     return folder

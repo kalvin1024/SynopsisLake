@@ -1,17 +1,35 @@
 # Databricks notebook source
+# /// script
+# [tool.databricks.environment]
+# environment_version = "6"
+# dependencies = [
+#   "pyarrow",
+#   "scipy",
+#   "pandas",
+#   "numpy",
+#   "scikit-learn",
+#   "lightgbm",
+# ]
+# ///
 # MAGIC %md
-# MAGIC # 27 · Finer per-file histograms through ARM, at Source Shape's storage
+# MAGIC # 27 · Finer per-file histograms at Source Shape's storage: read file by file, and merged through ARM
 # MAGIC
 # MAGIC Reviewer question: Source Shape gives most source cells three 2×2 child
 # MAGIC counts, which looks like a per-file histogram twice as fine per side. If the lake spent the same bytes on finer
-# MAGIC per-file histograms and kept ARM, would the merged answers be as good?
+# MAGIC per-file histograms, would their answers be as good as Source Shape's direct answer R?
 # MAGIC
-# MAGIC For each scale (native, 1.5×, 2×, and the largest scale whose sources fit Source Shape's per-file bytes), the
-# MAGIC unchanged logger `ErrorPredictionLogExp` (default mode, as in the team's `ml_xy` job) builds every source histogram
-# MAGIC at that resolution from the raw points and ARM-merges them. Storage is charged like Source Shape's in notebook 24:
-# MAGIC source histograms plus the merged histogram (SLHIST01 codec), plus 24 gate bytes when gated.
+# MAGIC For each scale (native, 1.5×, 2×, and the largest scale whose sources fit Source Shape's per-file bytes, i.e. R's
+# MAGIC bytes), the unchanged logger `ErrorPredictionLogExp` (default mode, as in the team's `ml_xy` job) builds every
+# MAGIC source histogram at that resolution from the raw points. Each scale is read two ways:
 # MAGIC
-# MAGIC | Target merge | Meaning |
+# MAGIC * **File-by-file sum, no ARM** (the fair control for R): each source histogram estimates its part of the query and
+# MAGIC   the estimates are added, as R does. Storage is the four source histograms only, compared with R's bytes
+# MAGIC   (348,304 on Authors' Range, 2,171,376 on Europe). The logger writes this sum for every query (`srcSumEst`);
+# MAGIC   the module checks it against an independent Python sum of the logger's source histograms.
+# MAGIC * **Merged through ARM**, charged like Source Shape's gate in notebook 24: source histograms plus the merged
+# MAGIC   histogram (SLHIST01 codec), plus 24 gate bytes when gated.
+# MAGIC
+# MAGIC | ARM target | Meaning |
 # MAGIC |---|---|
 # MAGIC | merged to H's size | the merged histogram keeps H's size, so the finer sources spend Source Shape's per-file bytes |
 # MAGIC | largest merge within cap | the best square merge whose total fits the cap (unmerged if that fits) |
@@ -19,7 +37,7 @@
 # MAGIC
 # MAGIC Every row uses notebook 24's 2,000 fresh eastern queries, its region cut and H, read from the notebook 23 archive
 # MAGIC exactly as notebook 24 does. Targets are fixed by bytes before any eastern label is read; the optional
-# MAGIC count-interval gate is calibrated on western queries only. The first row rebuilds H and must reproduce the paper's
+# MAGIC count-interval gate (ARM rows only) is calibrated on western queries only. The first row rebuilds H and must reproduce the paper's
 # MAGIC "H, no gate" count (1,027 on Authors' Range, 683 on Europe), or the notebook stops.
 # MAGIC
 # MAGIC **Compute:** Serverless works (it includes Java 17 and `javac`), as does any classic cluster with a JDK. Each
@@ -188,7 +206,7 @@ for item in inputs:
     print(f"{item['dataset']}: {time.time() - started:.0f}s")
     tables.append(table)
 results = pd.concat(tables, ignore_index=True)
-fsa.save(results, run_folder)
+fsa.save(results, run_folder, work=work_root)
 print("Saved:", run_folder)
 
 # COMMAND ----------
@@ -196,11 +214,14 @@ print("Saved:", run_folder)
 # MAGIC %md
 # MAGIC ## Results
 # MAGIC
-# MAGIC Compare with the paper's region-budget table (caps matched to Source Shape storage): H with no gate leaves
-# MAGIC 51.35% / 34.15% of answers above 25%, the fine grid with no gate 4.30% / 0.45%, and H gated by Source Shape
-# MAGIC accepts 45.57% / 72.28% at 3.90% / 8.97% risk. Send `finer_source_arm_results.csv` from the folder above.
+# MAGIC Compare with the lower panel of the paper's region-budget table (the same 2,000 eastern queries per dataset):
+# MAGIC R with no gate leaves 18 and 0 answers above 25% (348,304 and 2,171,376 bytes; median error 2.72% and 0.36%),
+# MAGIC F with no gate 86 and 9, and H with no gate 1,027 and 683. The first table below is the file-by-file sum (no ARM).
+# MAGIC Download the run folder above (results CSVs and the per-query file-by-file answers).
 
 # COMMAND ----------
 
-show(fsa.paper_rows(results))
+rows = fsa.paper_rows(results)
+show(rows[rows.Method.str.contains("file-by-file")])
+show(rows[~rows.Method.str.contains("file-by-file")])
 show(results)
